@@ -1777,10 +1777,24 @@ static bool HasActiveTcpForPids(const std::vector<DWORD>& pids, uint16_t httpPor
             const auto* tbl = (const MIB_TCPTABLE_OWNER_PID*)buf.data();
             for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                 const auto& r = tbl->table[i];
-                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
                 if (!pidMatches(r.dwOwningPid)) continue;
+                // Discord ana uygulaması (discord_desktop_core) yüklendiyse yerel RPC portu (6463-6472) LISTEN durumundadır;
+                // güncelleyicide takılı değil, zaten açılmış demektir — ASLA yeniden başlatma!
+                if (r.dwState == MIB_TCP_STATE_LISTEN) {
+                    uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
+                    if (lPort >= 6463 && lPort <= 6472) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
                 uint16_t rPort = (uint16_t)(r.dwRemotePort & 0xFFFF);
-                if ((r.dwRemoteAddr == loopbackIp && rPort == netProxyPort) || rPort == netHttpsPort) {
+                uint16_t hostRPort = ntohs(rPort);
+                if (r.dwRemoteAddr == loopbackIp &&
+                    (rPort == netProxyPort || (hostRPort >= 3131 && hostRPort <= 3155))) {
+                    return true;
+                }
+                if (rPort == netHttpsPort) {
                     return true;
                 }
             }
@@ -1794,8 +1808,15 @@ static bool HasActiveTcpForPids(const std::vector<DWORD>& pids, uint16_t httpPor
             const auto* tbl6 = (const MIB_TCP6TABLE_OWNER_PID*)buf6.data();
             for (DWORD i = 0; i < tbl6->dwNumEntries; ++i) {
                 const auto& r = tbl6->table[i];
-                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
                 if (!pidMatches(r.dwOwningPid)) continue;
+                if (r.dwState == MIB_TCP_STATE_LISTEN) {
+                    uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
+                    if (lPort >= 6463 && lPort <= 6472) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
                 uint16_t rPort = (uint16_t)(r.dwRemotePort & 0xFFFF);
                 if (rPort == netHttpsPort || rPort == netProxyPort) {
                     return true;
@@ -1946,16 +1967,11 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
     size_t slash = workDir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) workDir.resize(slash);
 
-    wchar_t params[512] = {0};
-    if (passStartMinimized) {
-        _snwprintf_s(params, _countof(params), _TRUNCATE,
-            L"--proxy-server=\"http://127.0.0.1:%u\" --enable-features=EncryptedClientHello --start-minimized",
-            m_httpPort);
-    } else {
-        _snwprintf_s(params, _countof(params), _TRUNCATE,
-            L"--proxy-server=\"http://127.0.0.1:%u\" --enable-features=EncryptedClientHello",
-            m_httpPort);
-    }
+    // --proxy-server sabitlemeden başlat: hem updater.node hem Electron canlı Windows sistem proxy'sini
+    // dinamik olarak izler; YuziDPI durdurulursa veya port değişirse Discord ölü porta kilitli kalmaz!
+    const wchar_t* params = passStartMinimized
+        ? L"--enable-features=EncryptedClientHello --start-minimized"
+        : L"--enable-features=EncryptedClientHello";
 
     ShellExecuteW(NULL, L"open", discordExe.c_str(), params, workDir.c_str(), SW_SHOWNORMAL);
     Log(L"[↻] Başlangıçta takılı kalan Discord otomatik kurtarıldı.");
@@ -2218,15 +2234,15 @@ void ZeroDpiEngine::LoadConfig(const std::wstring& iniPath, bool& outAutoConnect
     outAutoLaunchApps = true;
     m_autoLaunchApps.store(true);
     if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        outAutoConnect = false;
-        outStartMinimized = false;
+        outAutoConnect = true;
+        outStartMinimized = true;
         return;
     }
 
     int scope = GetPrivateProfileIntW(L"Settings", L"ScopeMode", 0, iniPath.c_str());
     int mode = GetPrivateProfileIntW(L"Settings", L"StageMode", 1, iniPath.c_str());
-    outAutoConnect = (GetPrivateProfileIntW(L"Settings", L"AutoConnect", 0, iniPath.c_str()) != 0);
-    outStartMinimized = (GetPrivateProfileIntW(L"Settings", L"StartMinimized", 0, iniPath.c_str()) != 0);
+    outAutoConnect = (GetPrivateProfileIntW(L"Settings", L"AutoConnect", 1, iniPath.c_str()) != 0);
+    outStartMinimized = (GetPrivateProfileIntW(L"Settings", L"StartMinimized", 1, iniPath.c_str()) != 0);
 
     SetScopeMode((TunnelScopeMode)scope);
     SetSelectedMode(mode);

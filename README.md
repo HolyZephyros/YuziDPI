@@ -2,7 +2,7 @@
 
 **YuziDPI**, Windows için geliştirilmiş, çekirdek sürücüsü gerektirmeyen, tek dosya (`.exe`), ultra hafif (**~1.2 MB RAM**) **Akıllı Yerel Tünel & Ağ Paket Optimizasyon** aracıdır.
 
-> **[⬇ Son Sürümü İndir (YuziDPI.exe — v1.1.2)](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/YuziDPI.exe)**
+> **[⬇ Son Sürümü İndir (YuziDPI.exe — v1.1.3)](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/YuziDPI.exe)**
 
 ---
 
@@ -15,9 +15,9 @@
   3. **Tüm Sistem:** Bilgisayardaki tüm trafiği seçili kademe üzerinden geçirir.
 - **6 Canlı Kademe (`1..6`):** Kapatıp açmaya gerek kalmadan tek tıkla kademeler arasında anında canlı geçiş yapar.
 - **Tam Discord Uyumluluğu:** Discord'un güncelleyicisi (`Update.exe` / `updater.node`), ses sunucuları ve medya CDN'leri ile kutudan çıktığı gibi çalışır; Windows açılışındaki güncelleme takılmalarını otomatik kurtarır.
-- **Sessiz OTA Otomatik Güncelleme:** GitHub Releases üzerinden yeni sürüm yayınlandığında yalnızca ilk açılışta kontrol ederek kendini günceller.
+- **Kullanıcı Kontrollü OTA Güncelleme:** `Güncelleme Kontrolü` ve `Sormadan Otomatik Kur` anahtarları ile ister tam otomatik, ister üst bardaki sürüm rozetinden tek tıkla manuel güncelleme yapılır.
 - **19 Dil Desteği:** Türkçe, İngilizce, Almanca, Fransızca, İspanyolca, Portekizce, İtalyanca, Rusça, Japonca, Korece, Çince, Arapça, Felemenkçe, Lehçe, Hintçe, Endonezce, Tayca, Vietnamca ve Ukraynaca.
-- **Catppuccin Mocha Arayüz:** Göz yormayan mat Catppuccin Mocha karanlık tema.
+- **Catppuccin Mocha & Gömülü Inter Arayüz:** Göz yormayan mat Catppuccin Mocha karanlık tema ve `.exe` içine gömülü resmi Inter yazı tipi.
 
 ---
 

@@ -38,7 +38,10 @@ using namespace Gdiplus;
 #define ID_CHK_AUTOCONN   131
 #define ID_CHK_WINSTART   132
 #define ID_CHK_MINSTART   133
+#define ID_CHK_UPD_CHECK  134
+#define ID_CHK_UPD_AUTO   135
 #define ID_BTN_LANG       140
+#define ID_BTN_UPDATE     141
 
 #define ID_BTN_ADD_EXE    202
 #define ID_BTN_ADD_FOLDER 203
@@ -75,11 +78,14 @@ using namespace Gdiplus;
 
 static HWND g_hMainWnd        = NULL;
 static HWND g_hBtnLang        = NULL;
+static HWND g_hBtnUpdate      = NULL;
 static HWND g_hScopeTabs[3]   = { NULL, NULL, NULL };
 static HWND g_hStageBtns[6]   = { NULL, NULL, NULL, NULL, NULL, NULL };
 static HWND g_hChkAutoConn    = NULL;
 static HWND g_hChkWinStart    = NULL;
 static HWND g_hChkMinStart    = NULL;
+static HWND g_hChkUpdCheck    = NULL;
+static HWND g_hChkUpdAuto     = NULL;
 
 static HWND g_hBtnAddExe      = NULL;
 static HWND g_hBtnAddFolder   = NULL;
@@ -106,9 +112,11 @@ static int    g_dpi           = 96;
 
 static ULONG_PTR g_gdiplusToken = 0;
 
-static bool      g_chkStateAutoConn = false;
+static bool      g_chkStateAutoConn = true;
 static bool      g_chkStateWinStart = false;
-static bool      g_chkStateMinStart = false;
+static bool      g_chkStateMinStart = true;
+static bool      g_chkStateUpdCheck = true;
+static bool      g_chkStateUpdAuto  = true;
 static AppLangId g_lang             = LANG_ID_TR;
 
 struct FilteredTargetRow {
@@ -129,6 +137,7 @@ static int  g_sbDragGrabY   = 0;
 static ZeroDpiEngine g_engine;
 static NOTIFYICONDATAW g_nid{};
 static std::wstring g_iniPath;
+static HANDLE g_hSingleInstanceMutex = NULL;
 static bool g_preloadedConfig = false;
 static bool g_bootAutoConn    = false;
 static bool g_bootStartMin    = false;
@@ -156,7 +165,7 @@ static Color ToGdipColor(COLORREF c, BYTE alpha = 255) {
 }
 
 static RECT GetListViewportRect() {
-    RECT rc = { S(32), S(356), S(608), S(606) };
+    RECT rc = { S(32), S(356), S(608), S(590) };
     return rc;
 }
 
@@ -365,6 +374,8 @@ static void SaveCurrentUiSettings() {
     ZeroDpiEngine::SetWindowsAutostart(g_chkStateWinStart, g_chkStateMinStart);
     g_engine.SaveConfig(g_iniPath, g_chkStateAutoConn, true, g_chkStateMinStart);
     WritePrivateProfileStringW(L"Settings", L"Language", L().code, g_iniPath.c_str());
+    WritePrivateProfileStringW(L"Settings", L"CheckUpdates", g_chkStateUpdCheck ? L"1" : L"0", g_iniPath.c_str());
+    WritePrivateProfileStringW(L"Settings", L"AutoInstallUpdates", g_chkStateUpdAuto ? L"1" : L"0", g_iniPath.c_str());
 }
 
 static void ApplyLanguageToControls() {
@@ -374,12 +385,15 @@ static void ApplyLanguageToControls() {
     if (g_hChkAutoConn)  SetWindowTextW(g_hChkAutoConn, L().chkAutoConn);
     if (g_hChkWinStart)  SetWindowTextW(g_hChkWinStart, L().chkWinStart);
     if (g_hChkMinStart)  SetWindowTextW(g_hChkMinStart, L().chkMinStart);
+    if (g_hChkUpdCheck)  SetWindowTextW(g_hChkUpdCheck, L().chkUpdCheck);
+    if (g_hChkUpdAuto)   SetWindowTextW(g_hChkUpdAuto, L().chkUpdAuto);
 
     RefreshTargetsListView();
 
     for (int i = 0; i < 3; ++i) if (g_hScopeTabs[i]) InvalidateRect(g_hScopeTabs[i], NULL, FALSE);
     for (int i = 0; i < 6; ++i) if (g_hStageBtns[i]) InvalidateRect(g_hStageBtns[i], NULL, FALSE);
     if (g_hBtnLang)      InvalidateRect(g_hBtnLang, NULL, FALSE);
+    if (g_hBtnUpdate)    InvalidateRect(g_hBtnUpdate, NULL, FALSE);
     if (g_hBtnAddDomain) InvalidateRect(g_hBtnAddDomain, NULL, FALSE);
     if (g_hBtnAddExe)    InvalidateRect(g_hBtnAddExe, NULL, FALSE);
     if (g_hBtnAddFolder) InvalidateRect(g_hBtnAddFolder, NULL, FALSE);
@@ -387,6 +401,8 @@ static void ApplyLanguageToControls() {
     if (g_hChkAutoConn)  InvalidateRect(g_hChkAutoConn, NULL, FALSE);
     if (g_hChkWinStart)  InvalidateRect(g_hChkWinStart, NULL, FALSE);
     if (g_hChkMinStart)  InvalidateRect(g_hChkMinStart, NULL, FALSE);
+    if (g_hChkUpdCheck)  InvalidateRect(g_hChkUpdCheck, NULL, FALSE);
+    if (g_hChkUpdAuto)   InvalidateRect(g_hChkUpdAuto, NULL, FALSE);
     if (g_hBtnStartStop) InvalidateRect(g_hBtnStartStop, NULL, FALSE);
     if (g_hMainWnd)      InvalidateRect(g_hMainWnd, NULL, FALSE);
 }
@@ -501,8 +517,8 @@ static void DrawNeumorphicControl(LPDRAWITEMSTRUCT dis) {
     HBITMAP hbm = CreateCompatibleBitmap(hdcOut, w, h);
     HGDIOBJ oldBm = SelectObject(hdc, hbm);
 
-    // Üst bardaki dil seçici Mantle (#181825) üzerinde, diğer butonlar Base (#1E1E2E) kart üzerinde
-    FillRect(hdc, &rc, (id == ID_BTN_LANG) ? g_hBrMantle : g_hBrBase);
+    // Üst bardaki dil seçici & güncelleme rozeti Mantle (#181825) üzerinde, diğer butonlar Base (#1E1E2E) kart üzerinde
+    FillRect(hdc, &rc, (id == ID_BTN_LANG || id == ID_BTN_UPDATE) ? g_hBrMantle : g_hBrBase);
 
     Graphics g(hdc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -517,6 +533,62 @@ static void DrawNeumorphicControl(LPDRAWITEMSTRUCT dis) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, CTP_SUBTEXT0);
         DrawTextW(hdc, langTxt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldF);
+
+        BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, oldBm);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+        return;
+    }
+
+    // 0b) ÜST BAR SÜRÜM & MANUEL GÜNCELLEME ROZETİ
+    if (id == ID_BTN_UPDATE) {
+        OtaUiState st = (OtaUiState)g_ota.state.load();
+        COLORREF fillCol = pressed ? CTP_CRUST : CTP_BASE;
+        COLORREF brdCol  = CTP_SURFACE0;
+        COLORREF txtCol  = CTP_SUBTEXT0;
+        HFONT useFont    = g_hFontSmall;
+        wchar_t updTxt[64] = {0};
+
+        if (st == OTA_UI_AVAILABLE) {
+            std::wstring tag;
+            {
+                std::lock_guard<std::mutex> lock(g_ota.mtx);
+                tag = g_ota.availableTag;
+            }
+            fillCol = pressed ? CTP_CRUST : CTP_MAUVE_BG;
+            brdCol  = CTP_MAUVE;
+            txtCol  = CTP_MAUVE;
+            useFont = g_hFontSmallB;
+            _snwprintf_s(updTxt, _countof(updTxt), _TRUNCATE, L"↑ %s", tag.empty() ? L"Update" : tag.c_str());
+        } else if (st == OTA_UI_INSTALLING) {
+            fillCol = CTP_MAUVE_BG;
+            brdCol  = CTP_MAUVE;
+            txtCol  = CTP_MAUVE;
+            useFont = g_hFontSmallB;
+            wcscpy_s(updTxt, L().updInstalling);
+        } else if (st == OTA_UI_UP_TO_DATE) {
+            fillCol = RGB(24, 38, 34);
+            brdCol  = RGB(46, 78, 66);
+            txtCol  = CTP_GREEN;
+            useFont = g_hFontSmallB;
+            wcscpy_s(updTxt, L().updUpToDate);
+        } else if (st == OTA_UI_CHECKING) {
+            fillCol = CTP_BASE;
+            brdCol  = CTP_SURFACE1;
+            txtCol  = CTP_SUBTEXT0;
+            useFont = g_hFontSmall;
+            wcscpy_s(updTxt, L().updChecking);
+        } else {
+            _snwprintf_s(updTxt, _countof(updTxt), _TRUNCATE, L"%s  ↻", YUZIDPI_VERSION_WSTR);
+        }
+
+        DrawFlatBox(g, rc, 5, fillCol, brdCol, 1.0f);
+        HGDIOBJ oldF = SelectObject(hdc, useFont);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, txtCol);
+        DrawTextW(hdc, updTxt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldF);
 
         BitBlt(hdcOut, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
@@ -590,23 +662,33 @@ static void DrawNeumorphicControl(LPDRAWITEMSTRUCT dis) {
         return;
     }
 
-    // C) ALT KOMPAKT MAT ANAHTARLAR (Oto Bağlan, Windows ile Aç, Gizli Başlat)
-    if (id == ID_CHK_AUTOCONN || id == ID_CHK_WINSTART || id == ID_CHK_MINSTART) {
+    // C) ALT KOMPAKT MAT ANAHTARLAR (Oto Bağlan, Windows ile Aç, Gizli Başlat, Güncelleme Anahtarları)
+    if (id == ID_CHK_AUTOCONN || id == ID_CHK_WINSTART || id == ID_CHK_MINSTART ||
+        id == ID_CHK_UPD_CHECK || id == ID_CHK_UPD_AUTO) {
         bool checked = false;
         if (id == ID_CHK_AUTOCONN) checked = g_chkStateAutoConn;
         else if (id == ID_CHK_WINSTART) checked = g_chkStateWinStart;
         else if (id == ID_CHK_MINSTART) checked = g_chkStateMinStart;
+        else if (id == ID_CHK_UPD_CHECK) checked = g_chkStateUpdCheck;
+        else if (id == ID_CHK_UPD_AUTO) checked = g_chkStateUpdAuto;
 
-        int swW = S(36);
+        bool disabled = (id == ID_CHK_UPD_AUTO && !g_chkStateUpdCheck);
+
+        int swW = S(34);
         int swH = S(18);
         int swY = rc.top + (rc.bottom - rc.top - swH) / 2;
         RectF trackRf((REAL)(rc.left + S(2)), (REAL)swY, (REAL)swW, (REAL)swH);
         GraphicsPath trackPath;
         BuildRoundRectPath(trackPath, trackRf.X, trackRf.Y, trackRf.Width, trackRf.Height, trackRf.Height * 0.5f);
 
-        SolidBrush trBr(ToGdipColor(checked ? CTP_MAUVE_BG : CTP_CRUST));
+        COLORREF trFill = disabled ? CTP_CRUST : (checked ? CTP_MAUVE_BG : CTP_CRUST);
+        COLORREF trBrd  = disabled ? CTP_SURFACE0 : (checked ? CTP_MAUVE : CTP_SURFACE0);
+        COLORREF knCol  = disabled ? CTP_SURFACE1 : (checked ? CTP_MAUVE : CTP_OVERLAY0);
+        COLORREF txCol  = disabled ? CTP_OVERLAY0 : (checked ? CTP_TEXT : CTP_SUBTEXT0);
+
+        SolidBrush trBr(ToGdipColor(trFill));
         g.FillPath(&trBr, &trackPath);
-        Pen trPen(ToGdipColor(checked ? CTP_MAUVE : CTP_SURFACE0), 1.0f);
+        Pen trPen(ToGdipColor(trBrd), 1.0f);
         g.DrawPath(&trPen, &trackPath);
 
         REAL pad = (REAL)S(3);
@@ -614,7 +696,7 @@ static void DrawNeumorphicControl(LPDRAWITEMSTRUCT dis) {
         REAL knobX = checked ? (trackRf.X + trackRf.Width - pad - knobD) : (trackRf.X + pad);
         REAL knobY = trackRf.Y + pad;
 
-        SolidBrush knobBr(ToGdipColor(checked ? CTP_MAUVE : CTP_OVERLAY0));
+        SolidBrush knobBr(ToGdipColor(knCol));
         g.FillEllipse(&knobBr, knobX, knobY, knobD, knobD);
 
         wchar_t label[64] = {0};
@@ -622,7 +704,7 @@ static void DrawNeumorphicControl(LPDRAWITEMSTRUCT dis) {
         RECT rcTxt = { (int)(trackRf.X + trackRf.Width) + S(8), rc.top, rc.right, rc.bottom };
         HGDIOBJ oldF = SelectObject(hdc, g_hFontNormal);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, checked ? CTP_TEXT : CTP_SUBTEXT0);
+        SetTextColor(hdc, txCol);
         DrawTextW(hdc, label, -1, &rcTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldF);
 
@@ -843,16 +925,11 @@ static void PaintNeumorphicDashboard(HWND hwnd, HDC hdcWin) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
 
-    // 2. Üst Başlık + Sürüm Etiketi + Canlı Durum Rozeti
+    // 2. Üst Başlık + Canlı Durum Rozeti (Sürüm/Güncelleme rozeti g_hBtnUpdate olarak çizilir)
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontTitle);
     SetTextColor(hdc, CTP_TEXT);
-    RECT rcTitle = { S(20), S(12), S(115), S(42) };
+    RECT rcTitle = { S(20), S(12), S(106), S(42) };
     DrawTextW(hdc, L"YuziDPI", -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    SelectObject(hdc, g_hFontSmall);
-    SetTextColor(hdc, CTP_OVERLAY0);
-    RECT rcVer = { S(106), S(16), S(170), S(42) };
-    DrawTextW(hdc, YUZIDPI_VERSION_WSTR, -1, &rcVer, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     bool running = g_engine.IsRunning();
     BypassStage curStage = g_engine.GetActiveStage();
@@ -892,7 +969,7 @@ static void PaintNeumorphicDashboard(HWND hwnd, HDC hdcWin) {
     DrawTextW(hdc, L().stageHint, -1, &rcHint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     // 4. KART 2: Tünellenen Hedefler Paneli
-    RECT rcCard2 = { S(18), S(250), S(622), S(664) };
+    RECT rcCard2 = { S(18), S(250), S(622), S(648) };
     DrawFlatBox(g, rcCard2, 8, CTP_BASE, CTP_SURFACE0, 1.0f);
 
     wchar_t card2Title[96];
@@ -926,17 +1003,17 @@ static void PaintNeumorphicDashboard(HWND hwnd, HDC hdcWin) {
     DrawFlatBadge(hdc, g, rcCB, 4, badgeTxt, badgeBg, badgeBrd, badgeCol, g_hFontSmall);
 
     if (scope == SCOPE_FULL_SYSTEM) {
-        RECT rcFullWell = { S(32), S(298), S(608), S(648) };
+        RECT rcFullWell = { S(32), S(298), S(608), S(634) };
         DrawFlatBox(g, rcFullWell, 6, CTP_CRUST, CTP_SURFACE0, 1.0f);
 
         SelectObject(hdc, g_hFontBold);
         SetTextColor(hdc, CTP_TEXT);
-        RECT rcFT1 = { S(56), S(434), S(584), S(462) };
+        RECT rcFT1 = { S(56), S(426), S(584), S(454) };
         DrawTextW(hdc, L().fullSystemTitle, -1, &rcFT1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(hdc, g_hFontNormal);
         SetTextColor(hdc, CTP_OVERLAY0);
-        RECT rcFT2 = { S(84), S(468), S(556), S(528) };
+        RECT rcFT2 = { S(84), S(460), S(556), S(520) };
         DrawTextW(hdc, L().fullSystemSub, -1, &rcFT2, DT_CENTER | DT_WORDBREAK);
     } else {
         RECT rcInputWell = { S(32), S(298), S(478), S(340) };
@@ -948,9 +1025,12 @@ static void PaintNeumorphicDashboard(HWND hwnd, HDC hdcWin) {
         PaintCustomGlassTargetList(hdc, g);
     }
 
-    // 5. KART 3: Alt Ayar Barı
-    RECT rcCard3 = { S(18), S(676), S(622), S(742) };
+    // 5. KART 3: Alt Ayar Barı (2 Satır Anahtar + Sağda Başlat / Durdur)
+    RECT rcCard3 = { S(18), S(660), S(622), S(752) };
     DrawFlatBox(g, rcCard3, 8, CTP_BASE, CTP_SURFACE0, 1.0f);
+
+    Pen divPen(ToGdipColor(CTP_SURFACE0), 1.0f);
+    g.DrawLine(&divPen, (REAL)S(32), (REAL)S(706) + 0.5f, (REAL)S(452), (REAL)S(706) + 0.5f);
 
     SelectObject(hdc, oldFont);
 
@@ -963,7 +1043,12 @@ static void PaintNeumorphicDashboard(HWND hwnd, HDC hdcWin) {
 static void CreateUiControls(HWND hwnd) {
     HINSTANCE hInst = GetModuleHandleW(NULL);
 
-    // 0. Üst Bar Dil Seçici Buton (19 Dil)
+    // 0. Üst Bar Sürüm/Güncelleme Rozeti ve Dil Seçici Buton (19 Dil)
+    g_hBtnUpdate = CreateWindowExW(0, L"BUTTON", YUZIDPI_VERSION_WSTR,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        S(108), S(14), S(96), S(24),
+        hwnd, (HMENU)ID_BTN_UPDATE, hInst, NULL);
+
     g_hBtnLang = CreateWindowExW(0, L"BUTTON", L"TR",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         S(392), S(14), S(56), S(24),
@@ -1006,32 +1091,41 @@ static void CreateUiControls(HWND hwnd) {
     // 4. Tünellenenler Kartı — Alt Satır: 3 Mat Buton
     g_hBtnAddExe = CreateWindowExW(0, L"BUTTON", L().btnAddExe,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(32), S(616), S(186), S(34), hwnd, (HMENU)ID_BTN_ADD_EXE, hInst, NULL);
+        S(32), S(600), S(186), S(34), hwnd, (HMENU)ID_BTN_ADD_EXE, hInst, NULL);
 
     g_hBtnAddFolder = CreateWindowExW(0, L"BUTTON", L().btnAddFolder,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(227), S(616), S(186), S(34), hwnd, (HMENU)ID_BTN_ADD_FOLDER, hInst, NULL);
+        S(227), S(600), S(186), S(34), hwnd, (HMENU)ID_BTN_ADD_FOLDER, hInst, NULL);
 
     g_hBtnRemove = CreateWindowExW(0, L"BUTTON", L().btnRemoveSel,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(422), S(616), S(186), S(34), hwnd, (HMENU)ID_BTN_REMOVE, hInst, NULL);
+        S(422), S(600), S(186), S(34), hwnd, (HMENU)ID_BTN_REMOVE, hInst, NULL);
 
-    // 5. Alt Kart — 3 Anahtar + Ana Başlat / Durdur Butonu
+    // 5. Alt Kart — 1. Satır: Başlangıç & Bağlantı Anahtarları
     g_hChkAutoConn = CreateWindowExW(0, L"BUTTON", L().chkAutoConn,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(32), S(692), S(126), S(34), hwnd, (HMENU)ID_CHK_AUTOCONN, hInst, NULL);
+        S(32), S(670), S(128), S(30), hwnd, (HMENU)ID_CHK_AUTOCONN, hInst, NULL);
 
     g_hChkWinStart = CreateWindowExW(0, L"BUTTON", L().chkWinStart,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(166), S(692), S(146), S(34), hwnd, (HMENU)ID_CHK_WINSTART, hInst, NULL);
+        S(164), S(670), S(150), S(30), hwnd, (HMENU)ID_CHK_WINSTART, hInst, NULL);
 
     g_hChkMinStart = CreateWindowExW(0, L"BUTTON", L().chkMinStart,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(320), S(692), S(122), S(34), hwnd, (HMENU)ID_CHK_MINSTART, hInst, NULL);
+        S(318), S(670), S(134), S(30), hwnd, (HMENU)ID_CHK_MINSTART, hInst, NULL);
+
+    // 5b. Alt Kart — 2. Satır: Güncelleme Anahtarları (Varsayılan Açık)
+    g_hChkUpdCheck = CreateWindowExW(0, L"BUTTON", L().chkUpdCheck,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        S(32), S(712), S(206), S(30), hwnd, (HMENU)ID_CHK_UPD_CHECK, hInst, NULL);
+
+    g_hChkUpdAuto = CreateWindowExW(0, L"BUTTON", L().chkUpdAuto,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        S(242), S(712), S(210), S(30), hwnd, (HMENU)ID_CHK_UPD_AUTO, hInst, NULL);
 
     g_hBtnStartStop = CreateWindowExW(0, L"BUTTON", L().btnStart,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(468), S(689), S(140), S(40), hwnd, (HMENU)ID_BTN_STARTSTOP, hInst, NULL);
+        S(468), S(682), S(140), S(48), hwnd, (HMENU)ID_BTN_STARTSTOP, hInst, NULL);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1067,6 +1161,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_chkStateAutoConn = autoConn;
             g_chkStateMinStart = startMin;
             g_chkStateWinStart = ZeroDpiEngine::IsWindowsAutostartEnabled();
+            g_chkStateUpdCheck = (GetPrivateProfileIntW(L"Settings", L"CheckUpdates", 1, g_iniPath.c_str()) != 0);
+            g_chkStateUpdAuto  = (GetPrivateProfileIntW(L"Settings", L"AutoInstallUpdates", 1, g_iniPath.c_str()) != 0);
 
             CreateUiControls(hwnd);
             RefreshTargetsListView();
@@ -1081,9 +1177,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_engine.EnableSystemSmartPac(false);
             }
 
-            // Sormadan Tam Otomatik (Sessiz) OTA Kontrolü — Yalnızca ilk açılışta 1 kez bakar
-            HANDLE hOta = CreateThread(NULL, 0, SilentOtaWorkerThreadProc, hwnd, 0, NULL);
-            if (hOta) CloseHandle(hOta);
+            // Kullanıcı tercihine göre ilk açılışta 1 kez OTA kontrolü
+            if (g_chkStateUpdCheck) {
+                StartOtaJob(hwnd, g_chkStateUpdAuto, false, false);
+            }
 
             SetTimer(hwnd, 1, 800, NULL);
             TrimWorkingSet();
@@ -1230,7 +1327,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 KillTimer(hwnd, 1);
                 CleanupOldOtaFiles();
                 UpdateStatusUi();
+            } else if (wParam == 2) {
+                KillTimer(hwnd, 2);
+                if (g_ota.state.load() == OTA_UI_UP_TO_DATE) {
+                    g_ota.state.store(OTA_UI_IDLE);
+                    if (g_hBtnUpdate) InvalidateRect(g_hBtnUpdate, NULL, FALSE);
+                }
             }
+            return 0;
+        }
+
+        case WM_OTA_STATUS: {
+            if ((OtaUiState)wParam == OTA_UI_UP_TO_DATE) {
+                SetTimer(hwnd, 2, 3500, NULL);
+            }
+            if (g_hBtnUpdate) InvalidateRect(g_hBtnUpdate, NULL, FALSE);
             return 0;
         }
 
@@ -1240,9 +1351,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             std::wstring exePath = GetCurrentExeFullPath();
             std::wstring oldPath = exePath + L".old";
 
-            // Önce sistem proxy'sini güvenle kapat (olası kesintide internet asla kilitli kalmasın)
+            // Önce sistem proxy'sini ve tek-örnek mutex'ini güvenle bırak
             if (wasRunning) {
                 g_engine.Stop();
+            }
+            if (g_hSingleInstanceMutex) {
+                CloseHandle(g_hSingleInstanceMutex);
+                g_hSingleInstanceMutex = NULL;
             }
 
             bool launchedHealthy = false;
@@ -1279,6 +1394,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (GetFileAttributesW(oldPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
                     MoveFileWithRetry(oldPath, exePath, 20, 150);
                 }
+                if (!g_hSingleInstanceMutex) {
+                    g_hSingleInstanceMutex = CreateMutexW(NULL, FALSE, L"Local\\YuziDPI_SingleInstance_v1");
+                }
                 if (wasRunning) {
                     g_engine.Start(3131, 1080);
                     UpdateStatusUi();
@@ -1313,6 +1431,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             if (id == ID_BTN_LANG) {
                 ShowLanguagePopupMenu(hwnd);
+                return 0;
+            }
+
+            if (id == ID_BTN_UPDATE) {
+                OtaUiState st = (OtaUiState)g_ota.state.load();
+                if (st == OTA_UI_AVAILABLE) {
+                    StartOtaJob(hwnd, true, true, true);
+                } else if (!g_ota.busy.load()) {
+                    StartOtaJob(hwnd, (g_chkStateUpdCheck && g_chkStateUpdAuto), true, false);
+                }
                 return 0;
             }
 
@@ -1366,6 +1494,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SaveCurrentUiSettings();
                 return 0;
             }
+            if (id == ID_CHK_UPD_CHECK) {
+                g_chkStateUpdCheck = !g_chkStateUpdCheck;
+                InvalidateRect(g_hChkUpdCheck, NULL, FALSE);
+                InvalidateRect(g_hChkUpdAuto, NULL, FALSE);
+                SaveCurrentUiSettings();
+                return 0;
+            }
+            if (id == ID_CHK_UPD_AUTO) {
+                if (g_chkStateUpdCheck) {
+                    g_chkStateUpdAuto = !g_chkStateUpdAuto;
+                    InvalidateRect(g_hChkUpdAuto, NULL, FALSE);
+                    SaveCurrentUiSettings();
+                }
+                return 0;
+            }
 
             if (id == ID_BTN_STARTSTOP) {
                 ToggleStartStop();
@@ -1391,6 +1534,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     SaveCurrentUiSettings();
                 }
             } else if (id == ID_TRAY_OPEN) {
+                ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             } else if (id == ID_TRAY_TOGGLE) {
@@ -1464,6 +1608,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_engine.SetCallbacks(nullptr, nullptr);
             g_engine.Stop();
             g_engine.EnableSystemSmartPac(false);
+            if (g_hSingleInstanceMutex) {
+                CloseHandle(g_hSingleInstanceMutex);
+                g_hSingleInstanceMutex = NULL;
+            }
             if (g_nid.hWnd) {
                 Shell_NotifyIconW(NIM_DELETE, &g_nid);
                 g_nid.hWnd = NULL;
@@ -1511,6 +1659,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         return 0;
     }
 
+    g_hSingleInstanceMutex = CreateMutexW(NULL, FALSE, L"Local\\YuziDPI_SingleInstance_v1");
+    if (g_hSingleInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_hSingleInstanceMutex);
+        g_hSingleInstanceMutex = NULL;
+        HWND hEx2 = NULL;
+        for (int i = 0; i < 20; ++i) {
+            hEx2 = FindWindowW(L"YuziDpiDarkLiquidGlassWnd", NULL);
+            if (hEx2) break;
+            Sleep(50);
+        }
+        if (hEx2 && (!lpCmdLine || wcsstr(lpCmdLine, L"--minimized") == nullptr)) {
+            PostMessageW(hEx2, WM_COMMAND, ID_TRAY_OPEN, 0);
+        }
+        return 0;
+    }
+
     // Açılış hızlandırması: Oto Bağlan aktifse UI/GDI+ kurulmadan önce (~10ms içinde) yerel tüneli başlat
     {
         g_iniPath = GetConfigIniPath();
@@ -1535,25 +1699,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     HDC screenDc = GetDC(NULL);
     if (screenDc) {
         g_dpi = GetDeviceCaps(screenDc, LOGPIXELSX);
-        ReleaseDC(NULL, screenDc);
     }
 
-    g_hFontTitle = CreateFontW(-MulDiv(15, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontSection = CreateFontW(-MulDiv(9, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontStageNum = CreateFontW(-MulDiv(14, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontNormal = CreateFontW(-MulDiv(9, g_dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontBold = CreateFontW(-MulDiv(9, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontSmall = CreateFontW(-MulDiv(8, g_dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontSmallB = CreateFontW(-MulDiv(8, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hFontBtnBig = CreateFontW(-MulDiv(10, g_dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    auto loadMemFont = [&](int resId) -> HANDLE {
+        HRSRC hRes = FindResourceW(hInstance, MAKEINTRESOURCEW(resId), RT_RCDATA);
+        if (!hRes) return NULL;
+        DWORD sz = SizeofResource(hInstance, hRes);
+        HGLOBAL hMem = LoadResource(hInstance, hRes);
+        if (!hMem || sz == 0) return NULL;
+        void* pData = LockResource(hMem);
+        if (!pData) return NULL;
+        DWORD numFonts = 0;
+        return AddFontMemResourceEx(pData, sz, NULL, &numFonts);
+    };
+
+    HANDLE hFontResReg  = loadMemFont(101);
+    HANDLE hFontResSemi = loadMemFont(102);
+
+    auto hasFontFace = [&](const wchar_t* face) -> bool {
+        if (!screenDc || !face || !face[0]) return false;
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
+        bool found = false;
+        EnumFontFamiliesExW(screenDc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
+            *(bool*)lp = true;
+            return 0;
+        }, (LPARAM)&found, 0);
+        return found;
+    };
+
+    auto makeUiFont = [&](int halfPts, int weight, const wchar_t* prefFace, const wchar_t* fallbackFace) -> HFONT {
+        const wchar_t* face = hasFontFace(prefFace) ? prefFace : fallbackFace;
+        return CreateFontW(-MulDiv(halfPts, g_dpi, 144), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, face);
+    };
+
+    const wchar_t* regFace  = (hFontResReg  != NULL) ? L"Inter"          : L"Segoe UI Variable Text";
+    const wchar_t* semiFace = (hFontResSemi != NULL) ? L"Inter SemiBold" : L"Segoe UI Variable Text Semibold";
+
+    g_hFontTitle    = makeUiFont(30, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontSection  = makeUiFont(17, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontStageNum = makeUiFont(28, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontNormal   = makeUiFont(18, FW_NORMAL, regFace,  L"Segoe UI");
+    g_hFontBold     = makeUiFont(18, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontSmall    = makeUiFont(16, FW_NORMAL, regFace,  L"Segoe UI");
+    g_hFontSmallB   = makeUiFont(16, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontBtnBig   = makeUiFont(19, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+
+    if (screenDc) {
+        ReleaseDC(NULL, screenDc);
+    }
 
     g_hBrMantle = CreateSolidBrush(CTP_MANTLE);
     g_hBrBase   = CreateSolidBrush(CTP_BASE);
@@ -1576,7 +1773,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     wc.lpszClassName = L"YuziDpiDarkLiquidGlassWnd";
     RegisterClassExW(&wc);
 
-    RECT rcWin = { 0, 0, S(640), S(756) };
+    RECT rcWin = { 0, 0, S(640), S(766) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRectEx(&rcWin, style, FALSE, 0);
 
@@ -1640,6 +1837,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     DeleteObject(g_hFontSmall);
     DeleteObject(g_hFontSmallB);
     DeleteObject(g_hFontBtnBig);
+    if (hFontResReg)  RemoveFontMemResourceEx(hFontResReg);
+    if (hFontResSemi) RemoveFontMemResourceEx(hFontResSemi);
     DeleteObject(g_hBrMantle);
     DeleteObject(g_hBrBase);
     DeleteObject(g_hBrCrust);

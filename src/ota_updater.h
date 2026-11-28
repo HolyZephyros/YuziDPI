@@ -3,11 +3,39 @@
 #include <winhttp.h>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <atomic>
 #include <cstdio>
 
-#define YUZIDPI_VERSION_STR   "1.1.2"
-#define YUZIDPI_VERSION_WSTR  L"v1.1.2"
+#define YUZIDPI_VERSION_STR   "1.1.3"
+#define YUZIDPI_VERSION_WSTR  L"v1.1.3"
 #define WM_OTA_RESTART        (WM_USER + 150)
+#define WM_OTA_STATUS         (WM_USER + 151)
+
+enum OtaUiState : int {
+    OTA_UI_IDLE       = 0,
+    OTA_UI_CHECKING   = 1,
+    OTA_UI_UP_TO_DATE = 2,
+    OTA_UI_AVAILABLE  = 3,
+    OTA_UI_INSTALLING = 4
+};
+
+struct OtaSharedState {
+    std::atomic<int>  state{OTA_UI_IDLE};
+    std::atomic<bool> busy{false};
+    std::mutex        mtx;
+    std::wstring      availableTag;
+    std::wstring      availableUrl;
+};
+
+static OtaSharedState g_ota;
+
+struct OtaJobCtx {
+    HWND hMainWnd;
+    bool autoInstall;
+    bool isManual;
+    bool installCachedOnly;
+};
 
 static inline std::wstring GetCurrentExeFullPath() {
     wchar_t buf[MAX_PATH] = {0};
@@ -248,66 +276,156 @@ static inline bool VerifyStagedUpdateSafe(const std::wstring& filePath) {
     return valid;
 }
 
-// Yalnızca ilk açılışta 1 kez bakar; AV taramasından sağ çıkıp doğrulanmadan asıl dosyaya dokunmaz
-static inline DWORD WINAPI SilentOtaWorkerThreadProc(LPVOID param) {
-    HWND hMainWnd = (HWND)param;
-    Sleep(2000);
-
-    std::string json = HttpGetReleaseJson(L"api.github.com", L"/repos/HolyZephyros/YuziDPI/releases/latest");
-    if (json.empty()) {
-        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-        EmptyWorkingSet(GetCurrentProcess());
-        return 0;
+static inline void NotifyOtaUi(HWND hMainWnd, OtaUiState st) {
+    g_ota.state.store((int)st);
+    if (hMainWnd && IsWindow(hMainWnd)) {
+        PostMessageW(hMainWnd, WM_OTA_STATUS, (WPARAM)st, 0);
     }
+}
 
-    std::string latestTag = ExtractJsonStringField(json, "tag_name");
-    if (latestTag.empty() || !IsRemoteVersionNewer(YUZIDPI_VERSION_STR, latestTag)) {
-        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-        EmptyWorkingSet(GetCurrentProcess());
-        return 0;
-    }
-
-    std::string downloadUrl = FindExeDownloadUrlInReleaseJson(json);
-    if (downloadUrl.empty()) return 0;
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, downloadUrl.c_str(), (int)downloadUrl.size(), NULL, 0);
-    if (wlen <= 0) return 0;
-    std::wstring downloadUrlW(wlen, 0);
-    MultiByteToWideChar(CP_UTF8, 0, downloadUrl.c_str(), (int)downloadUrl.size(), &downloadUrlW[0], wlen);
+static inline bool StageAndRestartOtaBinary(HWND hMainWnd, const std::wstring& downloadUrlW) {
+    if (downloadUrlW.empty()) return false;
 
     std::wstring exePath = GetCurrentExeFullPath();
     std::wstring updPath = exePath + L".update";
     std::wstring oldPath = exePath + L".old";
 
     if (!DownloadReleaseFileWinHttp(downloadUrlW, updPath)) {
-        return 0;
+        return false;
     }
 
     if (!VerifyStagedUpdateSafe(updPath)) {
         DeleteFileW(updPath.c_str());
-        return 0;
+        return false;
     }
 
     DeleteFileW(oldPath.c_str());
     if (!MoveFileWithRetry(exePath, oldPath, 10, 150)) {
         DeleteFileW(updPath.c_str());
-        return 0;
+        return false;
     }
 
     if (!MoveFileWithRetry(updPath, exePath, 12, 150)) {
         MoveFileWithRetry(oldPath, exePath, 20, 150);
         DeleteFileW(updPath.c_str());
-        return 0;
+        return false;
     }
 
     Sleep(350);
     if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         MoveFileWithRetry(oldPath, exePath, 20, 150);
-        return 0;
+        return false;
     }
 
     if (hMainWnd && IsWindow(hMainWnd)) {
         PostMessageW(hMainWnd, WM_OTA_RESTART, 0, 0);
+        return true;
     }
+    return false;
+}
+
+// İlk açılış kontrolü, manuel kontrol veya bekleyen güncellemeyi kurma iş parçacığı
+static inline DWORD WINAPI OtaWorkerThreadProc(LPVOID param) {
+    OtaJobCtx* ctx = (OtaJobCtx*)param;
+    if (!ctx) return 0;
+
+    HWND hMainWnd = ctx->hMainWnd;
+    bool autoInstall = ctx->autoInstall;
+    bool isManual = ctx->isManual;
+    bool installCachedOnly = ctx->installCachedOnly;
+    delete ctx;
+
+    if (g_ota.busy.exchange(true)) {
+        return 0;
+    }
+
+    if (installCachedOnly) {
+        std::wstring cachedUrl;
+        {
+            std::lock_guard<std::mutex> lock(g_ota.mtx);
+            cachedUrl = g_ota.availableUrl;
+        }
+        if (!cachedUrl.empty()) {
+            NotifyOtaUi(hMainWnd, OTA_UI_INSTALLING);
+            if (!StageAndRestartOtaBinary(hMainWnd, cachedUrl)) {
+                NotifyOtaUi(hMainWnd, OTA_UI_AVAILABLE);
+            }
+        } else {
+            NotifyOtaUi(hMainWnd, OTA_UI_IDLE);
+        }
+        g_ota.busy.store(false);
+        return 0;
+    }
+
+    if (!isManual) {
+        Sleep(2000);
+    } else {
+        NotifyOtaUi(hMainWnd, OTA_UI_CHECKING);
+    }
+
+    std::string json = HttpGetReleaseJson(L"api.github.com", L"/repos/HolyZephyros/YuziDPI/releases/latest");
+    if (json.empty()) {
+        NotifyOtaUi(hMainWnd, OTA_UI_IDLE);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+        EmptyWorkingSet(GetCurrentProcess());
+        g_ota.busy.store(false);
+        return 0;
+    }
+
+    std::string latestTag = ExtractJsonStringField(json, "tag_name");
+    if (latestTag.empty() || !IsRemoteVersionNewer(YUZIDPI_VERSION_STR, latestTag)) {
+        NotifyOtaUi(hMainWnd, isManual ? OTA_UI_UP_TO_DATE : OTA_UI_IDLE);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+        EmptyWorkingSet(GetCurrentProcess());
+        g_ota.busy.store(false);
+        return 0;
+    }
+
+    std::string downloadUrl = FindExeDownloadUrlInReleaseJson(json);
+    if (downloadUrl.empty()) {
+        NotifyOtaUi(hMainWnd, OTA_UI_IDLE);
+        g_ota.busy.store(false);
+        return 0;
+    }
+
+    int tlen = MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), (int)latestTag.size(), NULL, 0);
+    std::wstring tagW(tlen > 0 ? tlen : 0, 0);
+    if (tlen > 0) MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), (int)latestTag.size(), &tagW[0], tlen);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, downloadUrl.c_str(), (int)downloadUrl.size(), NULL, 0);
+    if (wlen <= 0) {
+        NotifyOtaUi(hMainWnd, OTA_UI_IDLE);
+        g_ota.busy.store(false);
+        return 0;
+    }
+    std::wstring downloadUrlW(wlen, 0);
+    MultiByteToWideChar(CP_UTF8, 0, downloadUrl.c_str(), (int)downloadUrl.size(), &downloadUrlW[0], wlen);
+
+    {
+        std::lock_guard<std::mutex> lock(g_ota.mtx);
+        g_ota.availableTag = tagW;
+        g_ota.availableUrl = downloadUrlW;
+    }
+
+    if (autoInstall) {
+        NotifyOtaUi(hMainWnd, OTA_UI_INSTALLING);
+        if (!StageAndRestartOtaBinary(hMainWnd, downloadUrlW)) {
+            NotifyOtaUi(hMainWnd, OTA_UI_AVAILABLE);
+        }
+    } else {
+        NotifyOtaUi(hMainWnd, OTA_UI_AVAILABLE);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+        EmptyWorkingSet(GetCurrentProcess());
+    }
+
+    g_ota.busy.store(false);
     return 0;
+}
+
+static inline void StartOtaJob(HWND hMainWnd, bool autoInstall, bool isManual, bool installCachedOnly = false) {
+    if (g_ota.busy.load()) return;
+    OtaJobCtx* ctx = new OtaJobCtx{ hMainWnd, autoInstall, isManual, installCachedOnly };
+    HANDLE h = CreateThread(NULL, 0, OtaWorkerThreadProc, ctx, 0, NULL);
+    if (h) CloseHandle(h);
+    else delete ctx;
 }
