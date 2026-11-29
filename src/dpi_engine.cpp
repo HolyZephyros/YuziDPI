@@ -221,7 +221,7 @@ void ZeroDpiEngine::SetScopeMode(TunnelScopeMode mode) {
 }
 
 void ZeroDpiEngine::SetSelectedMode(int mode) {
-    int st = (mode >= STAGE_1_FAST_TLS_REC && mode <= STAGE_6_UPSTREAM_TUNNEL) ? mode : STAGE_1_FAST_TLS_REC;
+    int st = (mode >= STAGE_1_FAST_TLS_REC && mode <= STAGE_6_UPSTREAM_TUNNEL) ? mode : STAGE_2_DUAL_PKT_0MS;
     int prev = m_selectedMode.exchange(st);
     m_activeStage.store(st);
     if (prev != st && m_running.load()) {
@@ -1181,7 +1181,7 @@ BypassStage ZeroDpiEngine::RunAutoDiscovery(int& outLatencyMs) {
 
     int selMode = m_selectedMode.load();
     if (selMode < STAGE_1_FAST_TLS_REC || selMode > STAGE_6_UPSTREAM_TUNNEL) {
-        selMode = STAGE_1_FAST_TLS_REC;
+        selMode = STAGE_2_DUAL_PKT_0MS;
         m_selectedMode.store(selMode);
     }
 
@@ -2280,7 +2280,7 @@ void ZeroDpiEngine::LoadConfig(const std::wstring& iniPath, bool& outAutoConnect
     }
 
     int scope = GetPrivateProfileIntW(L"Settings", L"ScopeMode", 0, iniPath.c_str());
-    int mode = GetPrivateProfileIntW(L"Settings", L"StageMode", 1, iniPath.c_str());
+    int mode = GetPrivateProfileIntW(L"Settings", L"StageMode", 2, iniPath.c_str());
     outAutoConnect = (GetPrivateProfileIntW(L"Settings", L"AutoConnect", 1, iniPath.c_str()) != 0);
     outStartMinimized = (GetPrivateProfileIntW(L"Settings", L"StartMinimized", 1, iniPath.c_str()) != 0);
 

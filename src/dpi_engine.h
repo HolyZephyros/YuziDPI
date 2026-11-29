@@ -101,7 +101,7 @@ public:
     void SetScopeMode(TunnelScopeMode mode);
     TunnelScopeMode GetScopeMode() const { return (TunnelScopeMode)m_scopeMode.load(); }
 
-    // Kademe seçimi (1..6 = Manuel Kademe, varsayılan 1) — Çalışırken anında geçiş yapar
+    // Kademe seçimi (1..6 = Manuel Kademe, varsayılan 2) — Çalışırken anında geçiş yapar
     void SetSelectedMode(int mode);
     void ApplyLiveSwitch(bool stageChanged = false);
     void OnSystemResume();
@@ -173,9 +173,9 @@ private:
     std::atomic<bool> m_useSystemPac{true};
     std::atomic<bool> m_autoLaunchApps{true};
     std::atomic<int>  m_scopeMode{SCOPE_ONLY_LISTED};
-    std::atomic<int>  m_selectedMode{STAGE_1_FAST_TLS_REC}; // 1..6 = Manuel Kademe
-    std::atomic<int>  m_activeStage{STAGE_1_FAST_TLS_REC};
-    std::atomic<int>  m_probeStage{STAGE_1_FAST_TLS_REC};
+    std::atomic<int>  m_selectedMode{STAGE_2_DUAL_PKT_0MS}; // 1..6 = Manuel Kademe (varsayılan 2)
+    std::atomic<int>  m_activeStage{STAGE_2_DUAL_PKT_0MS};
+    std::atomic<int>  m_probeStage{STAGE_2_DUAL_PKT_0MS};
     std::atomic<int>  m_lastLatencyMs{0};
     std::atomic<int>  m_activeWorkers{0};
     std::atomic<uint32_t> m_pacVersion{1};

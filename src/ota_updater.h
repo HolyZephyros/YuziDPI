@@ -7,8 +7,8 @@
 #include <atomic>
 #include <cstdio>
 
-#define YUZIDPI_VERSION_STR   "1.1.4"
-#define YUZIDPI_VERSION_WSTR  L"v1.1.4"
+#define YUZIDPI_VERSION_STR   "1.1.5"
+#define YUZIDPI_VERSION_WSTR  L"v1.1.5"
 #define WM_OTA_RESTART        (WM_USER + 150)
 #define WM_OTA_STATUS         (WM_USER + 151)
 
