@@ -138,6 +138,7 @@ static ZeroDpiEngine g_engine;
 static NOTIFYICONDATAW g_nid{};
 static std::wstring g_iniPath;
 static HANDLE g_hSingleInstanceMutex = NULL;
+static bool g_otaExiting      = false;
 static bool g_preloadedConfig = false;
 static bool g_bootAutoConn    = false;
 static bool g_bootStartMin    = false;
@@ -371,7 +372,6 @@ static void RefreshTargetsListView() {
 static void SaveCurrentUiSettings() {
     g_engine.SetUseSystemPac(true);
     g_engine.SetAutoLaunchApps(true);
-    ZeroDpiEngine::SetWindowsAutostart(g_chkStateWinStart, g_chkStateMinStart);
     g_engine.SaveConfig(g_iniPath, g_chkStateAutoConn, true, g_chkStateMinStart);
     WritePrivateProfileStringW(L"Settings", L"Language", L().code, g_iniPath.c_str());
     WritePrivateProfileStringW(L"Settings", L"CheckUpdates", g_chkStateUpdCheck ? L"1" : L"0", g_iniPath.c_str());
@@ -1046,7 +1046,7 @@ static void CreateUiControls(HWND hwnd) {
     // 0. Üst Bar Sürüm/Güncelleme Rozeti ve Dil Seçici Buton (19 Dil)
     g_hBtnUpdate = CreateWindowExW(0, L"BUTTON", YUZIDPI_VERSION_WSTR,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        S(108), S(14), S(96), S(24),
+        S(108), S(14), S(112), S(24),
         hwnd, (HMENU)ID_BTN_UPDATE, hInst, NULL);
 
     g_hBtnLang = CreateWindowExW(0, L"BUTTON", L"TR",
@@ -1381,6 +1381,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             if (launchedHealthy) {
+                g_otaExiting = true;
                 g_engine.SetCallbacks(nullptr, nullptr);
                 if (g_nid.hWnd) {
                     Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -1484,12 +1485,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (id == ID_CHK_WINSTART) {
                 g_chkStateWinStart = !g_chkStateWinStart;
+                ZeroDpiEngine::SetWindowsAutostart(g_chkStateWinStart, g_chkStateMinStart);
                 InvalidateRect(g_hChkWinStart, NULL, FALSE);
                 SaveCurrentUiSettings();
                 return 0;
             }
             if (id == ID_CHK_MINSTART) {
                 g_chkStateMinStart = !g_chkStateMinStart;
+                if (g_chkStateWinStart) {
+                    ZeroDpiEngine::SetWindowsAutostart(true, g_chkStateMinStart);
+                }
                 InvalidateRect(g_hChkMinStart, NULL, FALSE);
                 SaveCurrentUiSettings();
                 return 0;
@@ -1540,9 +1545,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (id == ID_TRAY_TOGGLE) {
                 ToggleStartStop();
             } else if (id == ID_TRAY_EXIT) {
-                g_engine.Stop();
-                g_engine.EnableSystemSmartPac(false);
-                if (g_nid.hWnd) Shell_NotifyIconW(NIM_DELETE, &g_nid);
+                if (g_engine.IsRunning()) g_engine.Stop();
+                else g_engine.EnableSystemSmartPac(false);
+                if (g_nid.hWnd) {
+                    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+                    g_nid.hWnd = NULL;
+                }
                 DestroyWindow(hwnd);
             }
             return 0;
@@ -1556,6 +1564,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_TRAYICON:
             if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
+                ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             } else if (lParam == WM_RBUTTONUP) {
@@ -1594,8 +1603,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_ENDSESSION:
             if (wParam != FALSE) {
                 g_engine.SetCallbacks(nullptr, nullptr);
-                g_engine.Stop();
-                g_engine.EnableSystemSmartPac(false);
+                if (g_engine.IsRunning()) g_engine.Stop();
+                else g_engine.EnableSystemSmartPac(false);
                 if (g_nid.hWnd) {
                     Shell_NotifyIconW(NIM_DELETE, &g_nid);
                     g_nid.hWnd = NULL;
@@ -1606,8 +1615,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DESTROY:
             g_hMainWnd = NULL;
             g_engine.SetCallbacks(nullptr, nullptr);
-            g_engine.Stop();
-            g_engine.EnableSystemSmartPac(false);
+            if (!g_otaExiting) {
+                if (g_engine.IsRunning()) g_engine.Stop();
+                else g_engine.EnableSystemSmartPac(false);
+            }
             if (g_hSingleInstanceMutex) {
                 CloseHandle(g_hSingleInstanceMutex);
                 g_hSingleInstanceMutex = NULL;

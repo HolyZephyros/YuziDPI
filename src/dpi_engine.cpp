@@ -1,5 +1,4 @@
 #include "dpi_engine.h"
-#include <tlhelp32.h>
 #include <shellapi.h>
 #include <stdarg.h>
 #include <algorithm>
@@ -15,6 +14,7 @@ struct ClientWorkerCtx {
 struct RelayHalfCtx {
     SOCKET src;
     SOCKET dst;
+    bool isPlainHttp;
 };
 
 static bool NormalizeHttpProxyRequest(const char* buf, int len, std::string& outData) {
@@ -64,7 +64,7 @@ static DWORD WINAPI RelayHalfThread(LPVOID param) {
         if (r <= 0) break;
         const char* sendPtr = buf.data();
         int sendLen = r;
-        if (NormalizeHttpProxyRequest(buf.data(), r, rewritten)) {
+        if (ctx->isPlainHttp && NormalizeHttpProxyRequest(buf.data(), r, rewritten)) {
             sendPtr = rewritten.data();
             sendLen = (int)rewritten.size();
         }
@@ -160,13 +160,14 @@ const wchar_t* ZeroDpiEngine::GetStageShortName(BypassStage stage) {
 }
 
 void ZeroDpiEngine::Log(const wchar_t* fmt, ...) {
-    if (!m_logCb) return;
+    EngineLogCallback cb = m_logCb.load();
+    if (!cb) return;
     wchar_t buf[1024];
     va_list args;
     va_start(args, fmt);
     _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, args);
     va_end(args);
-    m_logCb(buf);
+    cb(buf);
 }
 
 void ZeroDpiEngine::RegisterRelaySocket(SOCKET s) {
@@ -204,8 +205,8 @@ void ZeroDpiEngine::ApplyLiveSwitch(bool stageChanged) {
                 shutdown(s, SD_BOTH);
             }
         }
-        if (m_stateCb) {
-            m_stateCb((BypassStage)m_activeStage.load(), true, m_lastLatencyMs.load());
+        if (EngineStateCallback cb = m_stateCb.load()) {
+            cb((BypassStage)m_activeStage.load(), true, m_lastLatencyMs.load());
         }
     }
 }
@@ -236,9 +237,13 @@ void ZeroDpiEngine::AddTunnelItem(TunnelItemType type, const std::wstring& pathO
         while (!cleanVal.empty() && (cleanVal.back() == L' ' || cleanVal.back() == L'\t' || cleanVal.back() == L'/')) cleanVal.pop_back();
         if (_wcsnicmp(cleanVal.c_str(), L"https://", 8) == 0) cleanVal.erase(0, 8);
         else if (_wcsnicmp(cleanVal.c_str(), L"http://", 7) == 0) cleanVal.erase(0, 7);
+        if (_wcsnicmp(cleanVal.c_str(), L"*.", 2) == 0) cleanVal.erase(0, 2);
         if (_wcsnicmp(cleanVal.c_str(), L"www.", 4) == 0) cleanVal.erase(0, 4);
-        size_t slashPos = cleanVal.find(L'/');
-        if (slashPos != std::wstring::npos) cleanVal.resize(slashPos);
+        size_t cutPos = cleanVal.find_first_of(L"/?#: \t'\"\\");
+        if (cutPos != std::wstring::npos) cleanVal.resize(cutPos);
+        while (!cleanVal.empty() && cleanVal.front() == L'.') cleanVal.erase(cleanVal.begin());
+        while (!cleanVal.empty() && cleanVal.back() == L'.') cleanVal.pop_back();
+        if (cleanVal.find(L'.') == std::wstring::npos) return;
     }
     if (cleanVal.empty()) return;
 
@@ -722,10 +727,16 @@ std::string ZeroDpiEngine::ResolveDoH(const std::string& host, BypassStage stage
             { L"1.1.1.1", L"/dns-query?name=%S&type=A" }
         };
 
-        HINTERNET hSession = WinHttpOpen(L"ZeroDPI/2.3", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        const int providerCount = (int)(sizeof(providers) / sizeof(providers[0]));
+        int startIdx = m_bestDohProvider.load();
+        if (startIdx < 0 || startIdx >= providerCount) startIdx = 0;
+
+        HINTERNET hSession = WinHttpOpen(L"YuziDPI/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (hSession) {
             WinHttpSetTimeouts(hSession, 800, 800, 800, 800);
-            for (const auto& prov : providers) {
+            for (int step = 0; step < providerCount; ++step) {
+                int idx = (startIdx + step) % providerCount;
+                const auto& prov = providers[idx];
                 HINTERNET hConnect = WinHttpConnect(hSession, prov.server, INTERNET_DEFAULT_HTTPS_PORT, 0);
                 if (!hConnect) continue;
 
@@ -757,6 +768,7 @@ std::string ZeroDpiEngine::ResolveDoH(const std::string& host, BypassStage stage
                                 sockaddr_in testSa{};
                                 if (inet_pton(AF_INET, candidate.c_str(), &(testSa.sin_addr)) == 1 && !IsPoisonedOrInvalidIp(candidate)) {
                                     resolvedIp = candidate;
+                                    m_bestDohProvider.store(idx);
                                     break;
                                 }
                             }
@@ -1138,7 +1150,7 @@ bool ZeroDpiEngine::ProbeDomainAtStage(const std::string& host, uint16_t port, B
     SOCKET s = ConnectTcpWithTimeout(ip, port, 1400);
     if (s == INVALID_SOCKET) return false;
 
-    DWORD rwTimeout = 1000;
+    DWORD rwTimeout = 2000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rwTimeout, sizeof(rwTimeout));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&rwTimeout, sizeof(rwTimeout));
 
@@ -1187,7 +1199,7 @@ BypassStage ZeroDpiEngine::RunAutoDiscovery(int& outLatencyMs) {
     m_lastLatencyMs.store(lat);
     outLatencyMs = lat;
     Log(L"[✓] Seçili Kademe Aktif: %s (%d ms)", GetStageShortName(fixed), lat);
-    if (m_stateCb) m_stateCb(fixed, m_running.load(), lat);
+    if (EngineStateCallback cb = m_stateCb.load()) cb(fixed, m_running.load(), lat);
     m_discovering.store(false);
     return fixed;
 }
@@ -1208,7 +1220,18 @@ void ZeroDpiEngine::ServePacFile(SOCKET clientSock) {
     char proxyRet[160];
     _snprintf_s(proxyRet, sizeof(proxyRet), _TRUNCATE,
         "PROXY 127.0.0.1:%u; SOCKS5 127.0.0.1:%u",
-        m_httpPort, m_socksPort);
+        (unsigned)m_httpPort.load(), (unsigned)m_socksPort.load());
+
+    auto sanitizePacDomain = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        for (char c : raw) {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
 
     std::string pacBody =
         "function FindProxyForURL(url, host) {\r\n"
@@ -1241,9 +1264,9 @@ void ZeroDpiEngine::ServePacFile(SOCKET clientSock) {
         } else {
             for (const auto& it : items) {
                 if (!it.isExcluded || !it.enabled || it.type != ITEM_DOMAIN) continue;
-                std::string d = ToLowerAscii(WideToUtf8(it.pathOrDomain));
+                std::string d = sanitizePacDomain(ToLowerAscii(WideToUtf8(it.pathOrDomain)));
                 if (d.empty()) continue;
-                pacBody += "  if (dnsDomainIs(host, '" + d + "') || shExpMatch(host, '*." + d + "')) return 'DIRECT';\r\n";
+                pacBody += "  if (host === '" + d + "' || dnsDomainIs(host, '." + d + "')) return 'DIRECT';\r\n";
             }
             pacBody += std::string("  return '") + proxyRet + "';\r\n}\r\n";
         }
@@ -1278,7 +1301,8 @@ void ZeroDpiEngine::ServePacFile(SOCKET clientSock) {
             pacBody += std::string("  return '") + proxyRet + "';\r\n}\r\n";
         } else {
             std::vector<std::string> pacDomains;
-            auto addUniqueDom = [&](const std::string& dom) {
+            auto addUniqueDom = [&](const std::string& rawDom) {
+                std::string dom = sanitizePacDomain(rawDom);
                 if (dom.empty()) return;
                 for (const auto& ex : pacDomains) {
                     if (ex == dom) return;
@@ -1304,7 +1328,7 @@ void ZeroDpiEngine::ServePacFile(SOCKET clientSock) {
                 pacBody += "  if (";
                 for (size_t i = 0; i < pacDomains.size(); ++i) {
                     if (i > 0) pacBody += " ||\r\n      ";
-                    pacBody += "dnsDomainIs(host, '" + pacDomains[i] + "') || shExpMatch(host, '*." + pacDomains[i] + "')";
+                    pacBody += "host === '" + pacDomains[i] + "' || dnsDomainIs(host, '." + pacDomains[i] + "')";
                 }
                 pacBody += std::string(") {\r\n    return '") + proxyRet + "';\r\n  }\r\n  return 'DIRECT';\r\n}\r\n";
             }
@@ -1324,7 +1348,7 @@ void ZeroDpiEngine::ServePacFile(SOCKET clientSock) {
     send(clientSock, pacBody.c_str(), (int)pacBody.size(), 0);
 }
 
-int ZeroDpiEngine::RelaySockets(SOCKET s1, SOCKET s2) {
+int ZeroDpiEngine::RelaySockets(SOCKET s1, SOCKET s2, bool isPlainHttp) {
     DWORD idleTimeout = 180000; // 3 dakika hareketsiz kalan boş bağlantıları otomatik kapat
     BOOL keepAlive = TRUE;
     BOOL noDelay = TRUE;
@@ -1338,7 +1362,7 @@ int ZeroDpiEngine::RelaySockets(SOCKET s1, SOCKET s2) {
     RegisterRelaySocket(s1);
     RegisterRelaySocket(s2);
 
-    RelayHalfCtx* c1 = new RelayHalfCtx{ s1, s2 };
+    RelayHalfCtx* c1 = new RelayHalfCtx{ s1, s2, isPlainHttp };
     HANDLE hThread = CreateThread(nullptr, 128 * 1024, RelayHalfThread, c1, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!hThread) {
         delete c1;
@@ -1405,7 +1429,16 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
     setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
 
     char reqBuf[8192];
-    int n = recv(clientSock, reqBuf, sizeof(reqBuf) - 1, 0);
+    int n = 0;
+    const char* hdrEndPtr = nullptr;
+    while (n < (int)sizeof(reqBuf) - 1) {
+        int r = recv(clientSock, reqBuf + n, (int)sizeof(reqBuf) - 1 - n, 0);
+        if (r <= 0) break;
+        n += r;
+        reqBuf[n] = '\0';
+        hdrEndPtr = strstr(reqBuf, "\r\n\r\n");
+        if (hdrEndPtr) break;
+    }
     if (n <= 0) { closesocket(clientSock); return; }
     reqBuf[n] = '\0';
 
@@ -1413,7 +1446,7 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
     size_t firstLineLen = firstLineEnd ? (size_t)(firstLineEnd - reqBuf) : (size_t)n;
     std::string firstLine(reqBuf, firstLineLen);
     if (strncmp(reqBuf, "GET /pac", 8) == 0 || strncmp(reqBuf, "GET /proxy.pac", 14) == 0 ||
-        ( _strnicmp(reqBuf, "GET ", 4) == 0 && firstLine.find("/proxy.pac") != std::string::npos )) {
+        (_strnicmp(reqBuf, "GET ", 4) == 0 && firstLine.find("/proxy.pac") != std::string::npos)) {
         ServePacFile(clientSock);
         closesocket(clientSock);
         return;
@@ -1438,8 +1471,28 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
         send(clientSock, okResp, (int)strlen(okResp), 0);
 
         uint8_t firstPayload[8192];
-        int firstLen = RecvCompleteTlsPayload(clientSock, firstPayload, sizeof(firstPayload));
+        int firstLen = 0;
+        if (hdrEndPtr) {
+            int hdrBytes = (int)((hdrEndPtr + 4) - reqBuf);
+            if (n > hdrBytes) {
+                int extra = n - hdrBytes;
+                if (extra > (int)sizeof(firstPayload)) extra = (int)sizeof(firstPayload);
+                memcpy(firstPayload, reqBuf + hdrBytes, extra);
+                firstLen = extra;
+            }
+        }
+        if (firstLen == 0) {
+            firstLen = RecvCompleteTlsPayload(clientSock, firstPayload, sizeof(firstPayload));
+        }
         if (firstLen <= 0) { closesocket(clientSock); return; }
+
+        int sniStart = -1, sniLen = 0;
+        std::string sniHost;
+        if (FindTlsSniOffset(firstPayload, firstLen, sniStart, sniLen, sniHost) && !sniHost.empty()) {
+            if (host.empty() || isdigit((unsigned char)host[0])) {
+                host = sniHost;
+            }
+        }
 
         std::wstring clientExeName, matchReason;
         bool shouldBypass = ResolveBypassDecisionFast(clientSock, host, clientExeName, matchReason);
@@ -1464,11 +1517,7 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
                 host.c_str(), (int)usedStage);
         }
 
-        DWORD relayTimeout = 120000;
-        setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&relayTimeout, sizeof(relayTimeout));
-        setsockopt(remoteSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&relayTimeout, sizeof(relayTimeout));
-
-        RelaySockets(clientSock, remoteSock);
+        RelaySockets(clientSock, remoteSock, false);
         return;
     }
 
@@ -1480,6 +1529,7 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
         size_t lineEnd = reqStr.find("\r\n", hostPos);
         if (lineEnd != std::string::npos) {
             std::string host = reqStr.substr(hostPos + 6, lineEnd - (hostPos + 6));
+            while (!host.empty() && (host.back() == ' ' || host.back() == '\t' || host.back() == '\r')) host.pop_back();
             uint16_t port = 80;
             size_t colon = host.rfind(':');
             if (colon != std::string::npos) {
@@ -1495,7 +1545,7 @@ void ZeroDpiEngine::HandleHttpClient(SOCKET clientSock) {
                 } else {
                     SendAllExact(remoteSock, (const uint8_t*)reqBuf, n);
                 }
-                RelaySockets(clientSock, remoteSock);
+                RelaySockets(clientSock, remoteSock, true);
                 return;
             }
         }
@@ -1592,11 +1642,7 @@ void ZeroDpiEngine::HandleSocks5Client(SOCKET clientSock) {
             host.c_str(), (int)usedStage);
     }
 
-    DWORD relayTimeout = 120000;
-    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&relayTimeout, sizeof(relayTimeout));
-    setsockopt(remoteSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&relayTimeout, sizeof(relayTimeout));
-
-    RelaySockets(clientSock, remoteSock);
+    RelaySockets(clientSock, remoteSock, false);
 }
 
 DWORD WINAPI ZeroDpiEngine::ClientWorkerThreadProc(LPVOID param) {
@@ -1724,26 +1770,35 @@ static void CollectDiscordPids(std::vector<DWORD>& outPids, std::wstring& outBas
     outPids.clear();
     outBaseDir.clear();
 
-    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnap == INVALID_HANDLE_VALUE) return;
+    std::vector<DWORD> allPids(2048);
+    DWORD bytesNeeded = 0;
+    if (!EnumProcesses(allPids.data(), (DWORD)(allPids.size() * sizeof(DWORD)), &bytesNeeded)) {
+        return;
+    }
+    DWORD count = bytesNeeded / sizeof(DWORD);
+    if (count >= allPids.size()) {
+        allPids.resize(8192);
+        if (!EnumProcesses(allPids.data(), (DWORD)(allPids.size() * sizeof(DWORD)), &bytesNeeded)) {
+            return;
+        }
+        count = bytesNeeded / sizeof(DWORD);
+    }
 
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(hSnap, &pe)) {
-        do {
-            bool isUpdater = (_wcsicmp(pe.szExeFile, L"Update.exe") == 0);
-            bool isDiscord = (_wcsicmp(pe.szExeFile, L"Discord.exe") == 0);
-            if (!isUpdater && !isDiscord) continue;
+    for (DWORD i = 0; i < count; ++i) {
+        DWORD pid = allPids[i];
+        if (pid == 0) continue;
 
-            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            if (!hProc) continue;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) continue;
 
-            wchar_t fullPath[MAX_PATH] = {0};
-            DWORD sz = MAX_PATH;
-            if (QueryFullProcessImageNameW(hProc, 0, fullPath, &sz) && sz > 0) {
-                std::wstring pathStr(fullPath, sz);
-                if (ContainsWideCaseInsensitive(pathStr, L"\\Discord\\")) {
-                    outPids.push_back(pe.th32ProcessID);
+        wchar_t fullPath[MAX_PATH] = {0};
+        DWORD sz = MAX_PATH;
+        if (QueryFullProcessImageNameW(hProc, 0, fullPath, &sz) && sz > 0) {
+            std::wstring pathStr(fullPath, sz);
+            if (ContainsWideCaseInsensitive(pathStr, L"\\Discord\\")) {
+                std::wstring exe = ExtractFileName(pathStr);
+                if (_wcsicmp(exe.c_str(), L"Discord.exe") == 0 || _wcsicmp(exe.c_str(), L"Update.exe") == 0) {
+                    outPids.push_back(pid);
                     if (outBaseDir.empty()) {
                         std::wstring lower = pathStr;
                         for (auto& ch : lower) ch = towlower(ch);
@@ -1754,47 +1809,30 @@ static void CollectDiscordPids(std::vector<DWORD>& outPids, std::wstring& outBas
                     }
                 }
             }
-            CloseHandle(hProc);
-        } while (Process32NextW(hSnap, &pe));
+        }
+        CloseHandle(hProc);
     }
-    CloseHandle(hSnap);
 }
 
-static bool HasActiveTcpForPids(const std::vector<DWORD>& pids, uint16_t httpPort) {
+// Discord ana uygulaması (discord_desktop_core) yüklendiyse yerel RPC portu (6463-6472) LISTEN durumundadır.
+// Güncelleyicide 10054 döngüsünde takılı kalan Discord ise :443'e kısa TCP SYN-ACK yapıp RST yese bile
+// 6463-6472 RPC portunu ASLA açamaz. Bu yüzden yalnızca RPC LISTEN (veya büyük ana pencere) kontrol edilir!
+static bool HasDiscordRpcListener(const std::vector<DWORD>& pids) {
     if (pids.empty()) return false;
-    const uint16_t netProxyPort = htons(httpPort);
-    const uint16_t netHttpsPort = htons(443);
-    const DWORD loopbackIp = htonl(INADDR_LOOPBACK);
-
     auto pidMatches = [&](DWORD pid) -> bool {
         return std::find(pids.begin(), pids.end(), pid) != pids.end();
     };
 
     DWORD sz4 = 0;
-    if (GetExtendedTcpTable(nullptr, &sz4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER && sz4 > 0) {
+    if (GetExtendedTcpTable(nullptr, &sz4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == ERROR_INSUFFICIENT_BUFFER && sz4 > 0) {
         std::vector<uint8_t> buf(sz4);
-        if (GetExtendedTcpTable(buf.data(), &sz4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+        if (GetExtendedTcpTable(buf.data(), &sz4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
             const auto* tbl = (const MIB_TCPTABLE_OWNER_PID*)buf.data();
             for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                 const auto& r = tbl->table[i];
                 if (!pidMatches(r.dwOwningPid)) continue;
-                // Discord ana uygulaması (discord_desktop_core) yüklendiyse yerel RPC portu (6463-6472) LISTEN durumundadır;
-                // güncelleyicide takılı değil, zaten açılmış demektir — ASLA yeniden başlatma!
-                if (r.dwState == MIB_TCP_STATE_LISTEN) {
-                    uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
-                    if (lPort >= 6463 && lPort <= 6472) {
-                        return true;
-                    }
-                    continue;
-                }
-                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
-                uint16_t rPort = (uint16_t)(r.dwRemotePort & 0xFFFF);
-                uint16_t hostRPort = ntohs(rPort);
-                if (r.dwRemoteAddr == loopbackIp &&
-                    (rPort == netProxyPort || (hostRPort >= 3131 && hostRPort <= 3155))) {
-                    return true;
-                }
-                if (rPort == netHttpsPort) {
+                uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
+                if (lPort >= 6463 && lPort <= 6472) {
                     return true;
                 }
             }
@@ -1802,23 +1840,15 @@ static bool HasActiveTcpForPids(const std::vector<DWORD>& pids, uint16_t httpPor
     }
 
     DWORD sz6 = 0;
-    if (GetExtendedTcpTable(nullptr, &sz6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER && sz6 > 0) {
+    if (GetExtendedTcpTable(nullptr, &sz6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0) == ERROR_INSUFFICIENT_BUFFER && sz6 > 0) {
         std::vector<uint8_t> buf6(sz6);
-        if (GetExtendedTcpTable(buf6.data(), &sz6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+        if (GetExtendedTcpTable(buf6.data(), &sz6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
             const auto* tbl6 = (const MIB_TCP6TABLE_OWNER_PID*)buf6.data();
             for (DWORD i = 0; i < tbl6->dwNumEntries; ++i) {
                 const auto& r = tbl6->table[i];
                 if (!pidMatches(r.dwOwningPid)) continue;
-                if (r.dwState == MIB_TCP_STATE_LISTEN) {
-                    uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
-                    if (lPort >= 6463 && lPort <= 6472) {
-                        return true;
-                    }
-                    continue;
-                }
-                if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
-                uint16_t rPort = (uint16_t)(r.dwRemotePort & 0xFFFF);
-                if (rPort == netHttpsPort || rPort == netProxyPort) {
+                uint16_t lPort = ntohs((uint16_t)(r.dwLocalPort & 0xFFFF));
+                if (lPort >= 6463 && lPort <= 6472) {
                     return true;
                 }
             }
@@ -1829,6 +1859,8 @@ static bool HasActiveTcpForPids(const std::vector<DWORD>& pids, uint16_t httpPor
 
 struct VisibleWinCheckCtx {
     const std::vector<DWORD>* pids;
+    int minW;
+    int minH;
     bool foundVisible;
 };
 
@@ -1839,7 +1871,7 @@ static BOOL CALLBACK EnumVisibleDiscordWinProc(HWND hwnd, LPARAM lParam) {
     GetWindowThreadProcessId(hwnd, &pid);
     if (std::find(ctx->pids->begin(), ctx->pids->end(), pid) != ctx->pids->end()) {
         RECT rc{};
-        if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) > 50 && (rc.bottom - rc.top) > 50) {
+        if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) > ctx->minW && (rc.bottom - rc.top) > ctx->minH) {
             ctx->foundVisible = true;
             return FALSE;
         }
@@ -1847,10 +1879,17 @@ static BOOL CALLBACK EnumVisibleDiscordWinProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static bool HasVisibleWindowForPids(const std::vector<DWORD>& pids) {
-    VisibleWinCheckCtx ctx{ &pids, false };
+static bool HasVisibleWindowForPids(const std::vector<DWORD>& pids, int minW = 50, int minH = 50) {
+    VisibleWinCheckCtx ctx{ &pids, minW, minH, false };
     EnumWindows(EnumVisibleDiscordWinProc, (LPARAM)&ctx);
     return ctx.foundVisible;
+}
+
+static bool IsDiscordMainAppLoaded(const std::vector<DWORD>& pids) {
+    if (HasDiscordRpcListener(pids)) return true;
+    // Güncelleyici penceresi küçük (~300x350); büyük (>480x360) görünür pencere varsa ana Discord zaten açıktır
+    if (HasVisibleWindowForPids(pids, 480, 360)) return true;
+    return false;
 }
 
 static bool DiscordAutostartUsesMinimized() {
@@ -1896,10 +1935,10 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
     CollectDiscordPids(pids, baseDir);
     if (pids.empty()) return;
 
-    // Wi-Fi açılış gecikmesi varsa ağ hazır olmadan Discord'a dokunma
+    // Wi-Fi açılış gecikmesi varsa ağ hazır olmadan Discord'a dokunma (12 saniyeye kadar bekle)
     if (!m_lastProbeOk.load()) {
         BypassStage st = (BypassStage)m_activeStage.load();
-        for (int attempt = 0; attempt < 2 && m_running.load(); ++attempt) {
+        for (int attempt = 0; attempt < 6 && m_running.load(); ++attempt) {
             for (int w = 0; w < 20 && m_running.load(); ++w) Sleep(100);
             if (!m_running.load()) return;
             int lat = 0;
@@ -1911,15 +1950,15 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
         if (!m_lastProbeOk.load()) return;
     }
 
-    if (HasActiveTcpForPids(pids, m_httpPort)) return;
+    if (IsDiscordMainAppLoaded(pids)) return;
 
-    // İlk kontrolde aktif bağlantı yoksa 1.5sn bekle ve yeniden doğrula (açık Discord'un yeniden bağlanma anına denk gelmemek için)
-    for (int i = 0; i < 15 && m_running.load(); ++i) Sleep(100);
-    if (!m_running.load()) return;
-
-    CollectDiscordPids(pids, baseDir);
-    if (pids.empty()) return;
-    if (HasActiveTcpForPids(pids, m_httpPort)) return;
+    // Discord normal şekilde açılıyor olabilir; 7.5 sn boyunca her 0.5 sn'de bir RPC (6463-6472) açıldı mı kontrol et
+    for (int step = 0; step < 15 && m_running.load(); ++step) {
+        for (int s = 0; s < 5 && m_running.load(); ++s) Sleep(100);
+        if (!m_running.load()) return;
+        CollectDiscordPids(pids, baseDir);
+        if (pids.empty() || IsDiscordMainAppLoaded(pids)) return;
+    }
 
     if (baseDir.empty()) {
         wchar_t localAppData[MAX_PATH] = {0};
@@ -1995,8 +2034,8 @@ DWORD WINAPI ZeroDpiEngine::StartupWorkerThreadProc(LPVOID param) {
     }
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     EmptyWorkingSet(GetCurrentProcess());
-    if (self->m_stateCb) {
-        self->m_stateCb(st, self->m_running.load(), lat);
+    if (EngineStateCallback cb = self->m_stateCb.load()) {
+        cb(st, self->m_running.load(), lat);
     }
     self->m_activeWorkers.fetch_sub(1);
     return 0;
@@ -2031,18 +2070,18 @@ bool ZeroDpiEngine::Start(uint16_t httpPort, uint16_t socksPort) {
         SOCKET s = CreateLocalListenSocket(cand);
         if (s != INVALID_SOCKET) {
             m_httpListenSock = s;
-            m_httpPort = cand;
+            m_httpPort.store(cand);
             break;
         }
     }
 
     for (uint16_t offset = 0; offset < 25; ++offset) {
         uint16_t cand = (uint16_t)(socksPort + offset);
-        if (cand == m_httpPort) continue;
+        if (cand == m_httpPort.load()) continue;
         SOCKET s = CreateLocalListenSocket(cand);
         if (s != INVALID_SOCKET) {
             m_socksListenSock = s;
-            m_socksPort = cand;
+            m_socksPort.store(cand);
             break;
         }
     }
@@ -2061,7 +2100,7 @@ bool ZeroDpiEngine::Start(uint16_t httpPort, uint16_t socksPort) {
     m_httpThread = CreateThread(nullptr, 128 * 1024, HttpAcceptThreadProc, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     m_socksThread = CreateThread(nullptr, 128 * 1024, SocksAcceptThreadProc, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    Log(L"[+] Tünel Aktif (127.0.0.1:%u / SOCKS5:%u)", m_httpPort, m_socksPort);
+    Log(L"[+] Tünel Aktif (127.0.0.1:%u / SOCKS5:%u)", (unsigned)m_httpPort.load(), (unsigned)m_socksPort.load());
 
     m_activeWorkers.fetch_add(1);
     HANDLE hDisc = CreateThread(nullptr, 128 * 1024, StartupWorkerThreadProc, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
@@ -2110,8 +2149,8 @@ void ZeroDpiEngine::Stop() {
     }
 
     Log(L"[■] Servis durduruldu, sistem proxy ayarları kapatıldı.");
-    if (m_stateCb) {
-        m_stateCb((BypassStage)m_activeStage.load(), false, 0);
+    if (EngineStateCallback cb = m_stateCb.load()) {
+        cb((BypassStage)m_activeStage.load(), false, 0);
     }
 }
 
@@ -2149,12 +2188,13 @@ bool ZeroDpiEngine::EnableSystemSmartPac(bool enable) {
     if (enable) {
         int scope = m_scopeMode.load();
         DWORD proxyEnable = 1;
+        uint16_t hp = m_httpPort.load();
         wchar_t proxyServer[64];
-        _snwprintf_s(proxyServer, _countof(proxyServer), _TRUNCATE, L"127.0.0.1:%u", m_httpPort);
+        _snwprintf_s(proxyServer, _countof(proxyServer), _TRUNCATE, L"127.0.0.1:%u", (unsigned)hp);
 
         uint32_t ver = m_pacVersion.fetch_add(1) + 1;
         wchar_t pacUrl[128];
-        _snwprintf_s(pacUrl, _countof(pacUrl), _TRUNCATE, L"http://127.0.0.1:%u/proxy.pac?v=%u", m_httpPort, ver);
+        _snwprintf_s(pacUrl, _countof(pacUrl), _TRUNCATE, L"http://127.0.0.1:%u/proxy.pac?v=%u", (unsigned)hp, ver);
 
         std::wstring proxyOverride = L"localhost;127.*;192.168.*;10.*;172.16.*;<local>";
         if (scope == SCOPE_ALL_EXCEPT_EXCLUDED) {
@@ -2274,11 +2314,10 @@ void ZeroDpiEngine::LoadConfig(const std::wstring& iniPath, bool& outAutoConnect
                 }
             }
         }
-        // updates.discord.com, dl.discordapp.net, cdn.discordapp.com, media.discordapp.net ve discord.gg eski ini dosyasında yoksa ekle
-        AddTunnelItem(ITEM_DOMAIN, L"updates.discord.com", false);
-        AddTunnelItem(ITEM_DOMAIN, L"dl.discordapp.net", false);
         int migratedV = GetPrivateProfileIntW(L"Settings", L"DefaultMigration", 0, iniPath.c_str());
         if (migratedV < 107) {
+            AddTunnelItem(ITEM_DOMAIN, L"updates.discord.com", false);
+            AddTunnelItem(ITEM_DOMAIN, L"dl.discordapp.net", false);
             if (migratedV < 104) {
                 AddTunnelItem(ITEM_DOMAIN, L"cdn.discordapp.com", false);
                 AddTunnelItem(ITEM_DOMAIN, L"media.discordapp.net", false);
@@ -2346,7 +2385,6 @@ bool ZeroDpiEngine::SetWindowsAutostart(bool enable, bool startMinimized) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
-    RegDeleteValueW(hKey, L"ZeroDPI");
     if (enable) {
         wchar_t exePath[MAX_PATH] = {0};
         GetModuleFileNameW(NULL, exePath, MAX_PATH);

@@ -124,8 +124,8 @@ public:
     static bool SetWindowsAutostart(bool enable, bool startMinimized = false);
 
     void SetCallbacks(EngineLogCallback logCb, EngineStateCallback stateCb) {
-        m_logCb = logCb;
-        m_stateCb = stateCb;
+        m_logCb.store(logCb);
+        m_stateCb.store(stateCb);
     }
 
     static const wchar_t* GetStageShortName(BypassStage stage);
@@ -149,7 +149,7 @@ private:
     void HandleHttpClient(SOCKET clientSock);
     void HandleSocks5Client(SOCKET clientSock);
     void ServePacFile(SOCKET clientSock);
-    int RelaySockets(SOCKET s1, SOCKET s2);
+    int RelaySockets(SOCKET s1, SOCKET s2, bool isPlainHttp = false);
 
     SOCKET ConnectToTarget(const std::string& host, uint16_t port, BypassStage stage);
     SOCKET ConnectViaUpstreamSocks5(const std::string& targetHost, uint16_t targetPort);
@@ -179,9 +179,10 @@ private:
     std::atomic<int>  m_lastLatencyMs{0};
     std::atomic<int>  m_activeWorkers{0};
     std::atomic<uint32_t> m_pacVersion{1};
+    std::atomic<int>      m_bestDohProvider{0};
 
-    uint16_t m_httpPort{3131};
-    uint16_t m_socksPort{1080};
+    std::atomic<uint16_t> m_httpPort{3131};
+    std::atomic<uint16_t> m_socksPort{1080};
 
     SOCKET m_httpListenSock{INVALID_SOCKET};
     SOCKET m_socksListenSock{INVALID_SOCKET};
@@ -197,6 +198,6 @@ private:
     std::vector<TunnelTargetItem> m_tunnelItems;
     std::vector<SOCKET> m_activeRelaySocks;
 
-    EngineLogCallback m_logCb{nullptr};
-    EngineStateCallback m_stateCb{nullptr};
+    std::atomic<EngineLogCallback> m_logCb{nullptr};
+    std::atomic<EngineStateCallback> m_stateCb{nullptr};
 };
