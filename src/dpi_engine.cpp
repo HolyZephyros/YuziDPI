@@ -142,7 +142,9 @@ ZeroDpiEngine::ZeroDpiEngine() {
 
 ZeroDpiEngine::~ZeroDpiEngine() {
     Stop();
-    EnableSystemSmartPac(false);
+    if (m_proxyOwned.load()) {
+        EnableSystemSmartPac(false);
+    }
     WSACleanup();
 }
 
@@ -2029,8 +2031,6 @@ DWORD WINAPI ZeroDpiEngine::StartupWorkerThreadProc(LPVOID param) {
         if (self->m_running.load() && !self->m_didStartupRescue.exchange(true)) {
             self->RescueStuckStartupDiscord();
         }
-    } else {
-        self->EnableSystemSmartPac(false);
     }
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     EmptyWorkingSet(GetCurrentProcess());
@@ -2042,6 +2042,13 @@ DWORD WINAPI ZeroDpiEngine::StartupWorkerThreadProc(LPVOID param) {
 }
 
 void ZeroDpiEngine::OnSystemResume() {
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = m_lastResumeTick.load();
+    if (prev != 0 && now >= prev && (now - prev) < 3000) {
+        return;
+    }
+    m_lastResumeTick.store(now);
+
     std::vector<SOCKET> staleSocks;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -2055,7 +2062,9 @@ void ZeroDpiEngine::OnSystemResume() {
                 shutdown(s, SD_BOTH);
             }
         }
-        EnableSystemSmartPac(true);
+        if (!IsCurrentSystemProxyMatching()) {
+            EnableSystemSmartPac(true);
+        }
     }
 }
 
@@ -2177,6 +2186,75 @@ struct YuziPerConnOptionListW {
     YuziPerConnOptionW* pOptions;
 };
 
+bool ZeroDpiEngine::HasStaleYuziSystemProxy() {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool stale = false;
+    DWORD proxyEnable = 0;
+    DWORD sz = sizeof(proxyEnable);
+    if (RegQueryValueExW(hKey, L"ProxyEnable", NULL, NULL, (LPBYTE)&proxyEnable, &sz) == ERROR_SUCCESS && proxyEnable != 0) {
+        wchar_t srv[256] = {0};
+        DWORD sSz = sizeof(srv);
+        if (RegQueryValueExW(hKey, L"ProxyServer", NULL, NULL, (LPBYTE)srv, &sSz) == ERROR_SUCCESS) {
+            if (_wcsnicmp(srv, L"127.0.0.1:31", 12) == 0) {
+                stale = true;
+            }
+        }
+    }
+    if (!stale) {
+        wchar_t pac[256] = {0};
+        DWORD pSz = sizeof(pac);
+        if (RegQueryValueExW(hKey, L"AutoConfigURL", NULL, NULL, (LPBYTE)pac, &pSz) == ERROR_SUCCESS) {
+            if (ContainsWideCaseInsensitive(pac, L"http://127.0.0.1:31") &&
+                ContainsWideCaseInsensitive(pac, L"/proxy.pac")) {
+                stale = true;
+            }
+        }
+    }
+    RegCloseKey(hKey);
+    return stale;
+}
+
+bool ZeroDpiEngine::IsCurrentSystemProxyMatching() const {
+    if (!m_running.load()) return false;
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD proxyEnable = 0;
+    DWORD sz = sizeof(proxyEnable);
+    bool ok = false;
+    if (RegQueryValueExW(hKey, L"ProxyEnable", NULL, NULL, (LPBYTE)&proxyEnable, &sz) == ERROR_SUCCESS && proxyEnable == 1) {
+        wchar_t expectedSrv[64];
+        _snwprintf_s(expectedSrv, _countof(expectedSrv), _TRUNCATE, L"127.0.0.1:%u", (unsigned)m_httpPort.load());
+        wchar_t curSrv[256] = {0};
+        DWORD sSz = sizeof(curSrv);
+        if (RegQueryValueExW(hKey, L"ProxyServer", NULL, NULL, (LPBYTE)curSrv, &sSz) == ERROR_SUCCESS &&
+            _wcsicmp(curSrv, expectedSrv) == 0) {
+            if (m_scopeMode.load() == SCOPE_FULL_SYSTEM) {
+                ok = true;
+            } else {
+                wchar_t curPac[256] = {0};
+                DWORD pSz = sizeof(curPac);
+                wchar_t pacPrefix[64];
+                _snwprintf_s(pacPrefix, _countof(pacPrefix), _TRUNCATE, L"http://127.0.0.1:%u/proxy.pac", (unsigned)m_httpPort.load());
+                if (RegQueryValueExW(hKey, L"AutoConfigURL", NULL, NULL, (LPBYTE)curPac, &pSz) == ERROR_SUCCESS &&
+                    _wcsnicmp(curPac, pacPrefix, wcslen(pacPrefix)) == 0) {
+                    ok = true;
+                }
+            }
+        }
+    }
+    RegCloseKey(hKey);
+    return ok;
+}
+
 bool ZeroDpiEngine::EnableSystemSmartPac(bool enable) {
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -2262,6 +2340,7 @@ bool ZeroDpiEngine::EnableSystemSmartPac(bool enable) {
     }
 
     RegCloseKey(hKey);
+    m_proxyOwned.store(enable);
     HANDLE hNotify = CreateThread(nullptr, 0, NotifyWinInetRefreshThread, nullptr, 0, nullptr);
     if (hNotify) {
         WaitForSingleObject(hNotify, enable ? 400 : 1500);

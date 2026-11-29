@@ -139,13 +139,17 @@ static NOTIFYICONDATAW g_nid{};
 static std::wstring g_iniPath;
 static HANDLE g_hSingleInstanceMutex = NULL;
 static bool g_otaExiting      = false;
+static bool g_hadOtaOldFile   = false;
+static bool g_systemSuspended = false;
 static bool g_preloadedConfig = false;
 static bool g_bootAutoConn    = false;
 static bool g_bootStartMin    = false;
 static UINT g_uMsgTaskbarCreated = 0;
 
 static LONG WINAPI YuziCrashSafeFilter(EXCEPTION_POINTERS*) {
-    g_engine.EnableSystemSmartPac(false);
+    if (g_engine.OwnsSystemProxy()) {
+        g_engine.EnableSystemSmartPac(false);
+    }
     if (g_nid.hWnd) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_nid.hWnd = NULL;
@@ -1173,7 +1177,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_engine.Start(3131, 1080);
                 }
                 UpdateStatusUi();
-            } else {
+            } else if (ZeroDpiEngine::HasStaleYuziSystemProxy()) {
                 g_engine.EnableSystemSmartPac(false);
             }
 
@@ -1183,6 +1187,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             SetTimer(hwnd, 1, 800, NULL);
+            if (g_hadOtaOldFile) {
+                SetTimer(hwnd, 3, 2500, NULL);
+            }
             TrimWorkingSet();
             return 0;
         }
@@ -1326,12 +1333,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (wParam == 1) {
                 KillTimer(hwnd, 1);
                 CleanupOldOtaFiles();
+                if (g_engine.IsRunning() && !g_engine.IsCurrentSystemProxyMatching()) {
+                    g_engine.EnableSystemSmartPac(true);
+                }
                 UpdateStatusUi();
             } else if (wParam == 2) {
                 KillTimer(hwnd, 2);
                 if (g_ota.state.load() == OTA_UI_UP_TO_DATE) {
                     g_ota.state.store(OTA_UI_IDLE);
                     if (g_hBtnUpdate) InvalidateRect(g_hBtnUpdate, NULL, FALSE);
+                }
+            } else if (wParam == 3) {
+                KillTimer(hwnd, 3);
+                CleanupOldOtaFiles();
+                if (g_engine.IsRunning() && !g_engine.IsCurrentSystemProxyMatching()) {
+                    g_engine.EnableSystemSmartPac(true);
                 }
             }
             return 0;
@@ -1546,7 +1562,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ToggleStartStop();
             } else if (id == ID_TRAY_EXIT) {
                 if (g_engine.IsRunning()) g_engine.Stop();
-                else g_engine.EnableSystemSmartPac(false);
+                else if (g_engine.OwnsSystemProxy()) g_engine.EnableSystemSmartPac(false);
                 if (g_nid.hWnd) {
                     Shell_NotifyIconW(NIM_DELETE, &g_nid);
                     g_nid.hWnd = NULL;
@@ -1592,8 +1608,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_POWERBROADCAST:
-            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                g_engine.OnSystemResume();
+            if (wParam == PBT_APMSUSPEND) {
+                g_systemSuspended = true;
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                if (g_systemSuspended) {
+                    g_systemSuspended = false;
+                    g_engine.OnSystemResume();
+                }
             }
             return TRUE;
 
@@ -1604,7 +1625,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (wParam != FALSE) {
                 g_engine.SetCallbacks(nullptr, nullptr);
                 if (g_engine.IsRunning()) g_engine.Stop();
-                else g_engine.EnableSystemSmartPac(false);
+                else if (g_engine.OwnsSystemProxy()) g_engine.EnableSystemSmartPac(false);
                 if (g_nid.hWnd) {
                     Shell_NotifyIconW(NIM_DELETE, &g_nid);
                     g_nid.hWnd = NULL;
@@ -1617,7 +1638,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_engine.SetCallbacks(nullptr, nullptr);
             if (!g_otaExiting) {
                 if (g_engine.IsRunning()) g_engine.Stop();
-                else g_engine.EnableSystemSmartPac(false);
+                else if (g_engine.OwnsSystemProxy()) g_engine.EnableSystemSmartPac(false);
             }
             if (g_hSingleInstanceMutex) {
                 CloseHandle(g_hSingleInstanceMutex);
@@ -1654,6 +1675,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     {
         std::wstring oldFile = GetCurrentExeFullPath() + L".old";
         if (GetFileAttributesW(oldFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            g_hadOtaOldFile = true;
             for (int i = 0; i < 60; ++i) {
                 if (!FindWindowW(L"YuziDpiDarkLiquidGlassWnd", NULL)) break;
                 Sleep(50);

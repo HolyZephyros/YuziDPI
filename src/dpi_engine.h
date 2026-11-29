@@ -92,6 +92,9 @@ public:
 
     // Sistem geneli PAC yönlendirmesi (Tarayıcılar için)
     bool EnableSystemSmartPac(bool enable);
+    bool OwnsSystemProxy() const { return m_proxyOwned.load(); }
+    bool IsCurrentSystemProxyMatching() const;
+    static bool HasStaleYuziSystemProxy();
     void SetUseSystemPac(bool use) { m_useSystemPac.store(use); }
     bool GetUseSystemPac() const { return m_useSystemPac.load(); }
     void SetAutoLaunchApps(bool launch) { m_autoLaunchApps.store(launch); }
@@ -167,6 +170,7 @@ private:
 
 private:
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_proxyOwned{false};
     std::atomic<bool> m_discovering{false};
     std::atomic<bool> m_didStartupRescue{false};
     std::atomic<bool> m_lastProbeOk{false};
@@ -180,6 +184,7 @@ private:
     std::atomic<int>  m_activeWorkers{0};
     std::atomic<uint32_t> m_pacVersion{1};
     std::atomic<int>      m_bestDohProvider{0};
+    std::atomic<ULONGLONG> m_lastResumeTick{0};
 
     std::atomic<uint16_t> m_httpPort{3131};
     std::atomic<uint16_t> m_socksPort{1080};
