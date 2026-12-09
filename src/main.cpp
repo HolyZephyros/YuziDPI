@@ -16,12 +16,20 @@
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <cstdlib>
 
 using namespace Gdiplus;
 
 #define WM_TRAYICON       (WM_USER + 100)
 #define WM_ENGINE_LOG     (WM_USER + 101)
 #define WM_ENGINE_STATE   (WM_USER + 102)
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED     0x02E0
+#endif
+
+static const int   BASE_CLIENT_W  = 640;
+static const int   BASE_CLIENT_H  = 766;
+static const DWORD MAIN_WND_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
 // Kontrol ID'leri
 #define ID_SCOPE_TAB_0    110
@@ -109,6 +117,10 @@ static HBRUSH g_hBrCrust      = NULL;
 static HICON  g_hIconBig      = NULL;
 static HICON  g_hIconSmall    = NULL;
 static int    g_dpi           = 96;
+static int    g_lastMonitorDpi = 96;
+static bool   g_hasInterReg   = false;
+static bool   g_hasInterSemi  = false;
+static bool   g_inDpiLayout   = false;
 
 static ULONG_PTR g_gdiplusToken = 0;
 
@@ -163,6 +175,165 @@ static const UiStrings& L() {
 
 static int S(int px) {
     return MulDiv(px, g_dpi, 96);
+}
+
+static void EnableBestDpiAwareness() {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (!hUser32) return;
+    typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+    auto pSetCtx = (PFN_SetProcessDpiAwarenessContext)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+    if (pSetCtx) {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+        pSetCtx((HANDLE)(INT_PTR)-4);
+    }
+}
+
+static int GetLiveWindowDpi(HWND hwnd) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        if (hwnd) {
+            typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+            auto pGetWinDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
+            if (pGetWinDpi) {
+                UINT d = pGetWinDpi(hwnd);
+                if (d >= 72 && d <= 480) return (int)d;
+            }
+        }
+        typedef UINT (WINAPI *PFN_GetDpiForSystem)();
+        auto pGetSysDpi = (PFN_GetDpiForSystem)GetProcAddress(hUser32, "GetDpiForSystem");
+        if (pGetSysDpi) {
+            UINT d = pGetSysDpi();
+            if (d >= 72 && d <= 480) return (int)d;
+        }
+    }
+    HDC dc = GetDC(NULL);
+    int dpi = 96;
+    if (dc) {
+        dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(NULL, dc);
+    }
+    return (dpi >= 72 && dpi <= 480) ? dpi : 96;
+}
+
+static void AdjustRectForDpi(RECT* rc, DWORD style, int monitorDpi) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        typedef BOOL (WINAPI *PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto pAdj = (PFN_AdjustWindowRectExForDpi)GetProcAddress(hUser32, "AdjustWindowRectExForDpi");
+        if (pAdj && pAdj(rc, style, FALSE, 0, (UINT)monitorDpi)) {
+            return;
+        }
+    }
+    AdjustWindowRectEx(rc, style, FALSE, 0);
+}
+
+static RECT GetTargetWorkArea(HWND hwnd, const RECT* hintRect) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR hMon = NULL;
+    if (hintRect) {
+        hMon = MonitorFromRect(hintRect, MONITOR_DEFAULTTONEAREST);
+    } else if (hwnd) {
+        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    } else {
+        hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    }
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        return mi.rcWork;
+    }
+    RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0);
+    return rcWork;
+}
+
+static int ComputeEffectiveUiDpi(int monitorDpi, const RECT& rcWork, int& outNcW, int& outNcH) {
+    if (monitorDpi < 72) monitorDpi = 96;
+    if (monitorDpi > 384) monitorDpi = 384;
+
+    RECT rcZero = { 0, 0, 0, 0 };
+    AdjustRectForDpi(&rcZero, MAIN_WND_STYLE, monitorDpi);
+    outNcW = rcZero.right - rcZero.left;
+    outNcH = rcZero.bottom - rcZero.top;
+
+    int workW = rcWork.right - rcWork.left;
+    int workH = rcWork.bottom - rcWork.top;
+    int margin = MulDiv(16, monitorDpi, 96);
+    if (margin < 12) margin = 12;
+
+    int availW = workW - outNcW - margin;
+    int availH = workH - outNcH - margin;
+    if (availW < 360) availW = 360;
+    if (availH < 430) availH = 430;
+
+    int maxDpiW = (availW * 96) / BASE_CLIENT_W;
+    int maxDpiH = (availH * 96) / BASE_CLIENT_H;
+    int effDpi = monitorDpi;
+    if (maxDpiW < effDpi) effDpi = maxDpiW;
+    if (maxDpiH < effDpi) effDpi = maxDpiH;
+    if (effDpi < 64) effDpi = 64;
+    return effDpi;
+}
+
+static void RecreateUiFonts(int dpi) {
+    if (dpi < 64) dpi = 64;
+    HDC screenDc = GetDC(NULL);
+    auto hasFontFace = [&](const wchar_t* face) -> bool {
+        if (!screenDc || !face || !face[0]) return false;
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
+        bool found = false;
+        EnumFontFamiliesExW(screenDc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
+            *(bool*)lp = true;
+            return 0;
+        }, (LPARAM)&found, 0);
+        return found;
+    };
+
+    auto makeUiFont = [&](int halfPts, int weight, const wchar_t* prefFace, const wchar_t* fallbackFace) -> HFONT {
+        const wchar_t* face = hasFontFace(prefFace) ? prefFace : fallbackFace;
+        return CreateFontW(-MulDiv(halfPts, dpi, 144), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, face);
+    };
+
+    const wchar_t* regFace  = g_hasInterReg  ? L"Inter"          : L"Segoe UI Variable Text";
+    const wchar_t* semiFace = g_hasInterSemi ? L"Inter SemiBold" : L"Segoe UI Variable Text Semibold";
+
+    HFONT oldTitle    = g_hFontTitle;
+    HFONT oldSection  = g_hFontSection;
+    HFONT oldStageNum = g_hFontStageNum;
+    HFONT oldNormal   = g_hFontNormal;
+    HFONT oldBold     = g_hFontBold;
+    HFONT oldSmall    = g_hFontSmall;
+    HFONT oldSmallB   = g_hFontSmallB;
+    HFONT oldBtnBig   = g_hFontBtnBig;
+
+    g_hFontTitle    = makeUiFont(30, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontSection  = makeUiFont(17, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontStageNum = makeUiFont(28, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontNormal   = makeUiFont(18, FW_NORMAL, regFace,  L"Segoe UI");
+    g_hFontBold     = makeUiFont(18, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontSmall    = makeUiFont(16, FW_NORMAL, regFace,  L"Segoe UI");
+    g_hFontSmallB   = makeUiFont(16, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+    g_hFontBtnBig   = makeUiFont(19, FW_NORMAL, semiFace, L"Segoe UI Semibold");
+
+    if (screenDc) {
+        ReleaseDC(NULL, screenDc);
+    }
+
+    if (g_hEditDomain) {
+        SendMessageW(g_hEditDomain, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+    }
+
+    if (oldTitle)    DeleteObject(oldTitle);
+    if (oldSection)  DeleteObject(oldSection);
+    if (oldStageNum) DeleteObject(oldStageNum);
+    if (oldNormal)   DeleteObject(oldNormal);
+    if (oldBold)     DeleteObject(oldBold);
+    if (oldSmall)    DeleteObject(oldSmall);
+    if (oldSmallB)   DeleteObject(oldSmallB);
+    if (oldBtnBig)   DeleteObject(oldBtnBig);
 }
 
 static Color ToGdipColor(COLORREF c, BYTE alpha = 255) {
@@ -1084,7 +1255,7 @@ static void CreateUiControls(HWND hwnd) {
     // 3. Tünellenenler Kartı — Üst Satır: Alan Adı Girişi + "+ Site Ekle"
     g_hEditDomain = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-        S(44), S(310), S(422), S(20), hwnd, (HMENU)ID_EDIT_DOMAIN, hInst, NULL);
+        S(44), S(308), S(422), S(24), hwnd, (HMENU)ID_EDIT_DOMAIN, hInst, NULL);
     SendMessageW(g_hEditDomain, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
     SendMessageW(g_hEditDomain, EM_SETCUEBANNER, FALSE, (LPARAM)L().cueAddDomain);
 
@@ -1130,6 +1301,140 @@ static void CreateUiControls(HWND hwnd) {
     g_hBtnStartStop = CreateWindowExW(0, L"BUTTON", L().btnStart,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         S(468), S(682), S(140), S(48), hwnd, (HMENU)ID_BTN_STARTSTOP, hInst, NULL);
+}
+
+static void LayoutUiControls() {
+    HDWP hdwp = BeginDeferWindowPos(22);
+    auto place = [&](HWND hCtrl, int x, int y, int w, int h) {
+        if (!hCtrl) return;
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, hCtrl, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            MoveWindow(hCtrl, x, y, w, h, TRUE);
+        }
+    };
+
+    place(g_hBtnUpdate, S(108), S(14), S(112), S(24));
+    place(g_hBtnLang,   S(392), S(14), S(56),  S(24));
+
+    int scW = S(186);
+    int scGap = S(9);
+    for (int i = 0; i < 3; ++i) {
+        place(g_hScopeTabs[i], S(32) + i * (scW + scGap), S(84), scW, S(48));
+    }
+
+    int stW = S(90);
+    int stGap = S(7);
+    for (int i = 0; i < 6; ++i) {
+        place(g_hStageBtns[i], S(32) + i * (stW + stGap), S(168), stW, S(54));
+    }
+
+    place(g_hEditDomain,   S(44),  S(308), S(422), S(24));
+    place(g_hBtnAddDomain, S(486), S(298), S(122), S(42));
+
+    place(g_hBtnAddExe,    S(32),  S(600), S(186), S(34));
+    place(g_hBtnAddFolder, S(227), S(600), S(186), S(34));
+    place(g_hBtnRemove,    S(422), S(600), S(186), S(34));
+
+    place(g_hChkAutoConn,  S(32),  S(670), S(128), S(30));
+    place(g_hChkWinStart,  S(164), S(670), S(150), S(30));
+    place(g_hChkMinStart,  S(318), S(670), S(134), S(30));
+
+    place(g_hChkUpdCheck,  S(32),  S(712), S(206), S(30));
+    place(g_hChkUpdAuto,   S(242), S(712), S(210), S(30));
+    place(g_hBtnStartStop, S(468), S(682), S(140), S(48));
+
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    }
+}
+
+static void ApplyDpiAndLayout(HWND hwnd, int monitorDpi, const RECT* suggestedRect, bool centerInWorkArea) {
+    if (!hwnd || !IsWindow(hwnd) || g_inDpiLayout) return;
+    g_inDpiLayout = true;
+
+    if (monitorDpi < 72 || monitorDpi > 480) {
+        monitorDpi = GetLiveWindowDpi(hwnd);
+    }
+    g_lastMonitorDpi = monitorDpi;
+
+    RECT rcWork = GetTargetWorkArea(hwnd, suggestedRect);
+    int ncW = 0, ncH = 0;
+    int targetDpi = ComputeEffectiveUiDpi(monitorDpi, rcWork, ncW, ncH);
+
+    int clientW = MulDiv(BASE_CLIENT_W, targetDpi, 96);
+    int clientH = MulDiv(BASE_CLIENT_H, targetDpi, 96);
+    int winW = clientW + ncW;
+    int winH = clientH + ncH;
+
+    int workW = rcWork.right - rcWork.left;
+    int workH = rcWork.bottom - rcWork.top;
+
+    int x = rcWork.left + (workW - winW) / 2;
+    int y = rcWork.top + (workH - winH) / 2;
+    if (suggestedRect) {
+        x = suggestedRect->left;
+        y = suggestedRect->top;
+    } else if (!centerInWorkArea) {
+        RECT rcCur{};
+        if (GetWindowRect(hwnd, &rcCur)) {
+            x = rcCur.left;
+            y = rcCur.top;
+        }
+    }
+
+    if (x + winW > rcWork.right)  x = rcWork.right - winW;
+    if (y + winH > rcWork.bottom) y = rcWork.bottom - winH;
+    if (x < rcWork.left) x = rcWork.left;
+    if (y < rcWork.top)  y = rcWork.top;
+
+    if (g_dpi != targetDpi) {
+        g_dpi = targetDpi;
+        RecreateUiFonts(g_dpi);
+    }
+
+    SetWindowPos(hwnd, NULL, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    // İşletim sistemi pencereyi daha küçük bir boyuta kısıtladıysa içerik asla taşmasın diye anında uydur
+    RECT rcActual{};
+    if (GetClientRect(hwnd, &rcActual) && rcActual.right > 0 && rcActual.bottom > 0) {
+        int fitW = (rcActual.right * 96) / BASE_CLIENT_W;
+        int fitH = (rcActual.bottom * 96) / BASE_CLIENT_H;
+        int fitDpi = (fitW < fitH) ? fitW : fitH;
+        if (fitDpi < 64) fitDpi = 64;
+        if ((rcActual.right < S(BASE_CLIENT_W) - 2 || rcActual.bottom < S(BASE_CLIENT_H) - 2) && fitDpi < g_dpi) {
+            g_dpi = fitDpi;
+            RecreateUiFonts(g_dpi);
+        }
+    }
+
+    LayoutUiControls();
+    ClampListScroll();
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    g_inDpiLayout = false;
+}
+
+static void SyncWindowToCurrentMonitorDpi(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || g_inDpiLayout) return;
+    int liveMonDpi = GetLiveWindowDpi(hwnd);
+    RECT rcWork = GetTargetWorkArea(hwnd, NULL);
+    int ncW = 0, ncH = 0;
+    int wantDpi = ComputeEffectiveUiDpi(liveMonDpi, rcWork, ncW, ncH);
+
+    RECT rcCur{};
+    GetClientRect(hwnd, &rcCur);
+    int wantClientW = MulDiv(BASE_CLIENT_W, wantDpi, 96);
+    int wantClientH = MulDiv(BASE_CLIENT_H, wantDpi, 96);
+
+    RECT rcWinCur{};
+    GetWindowRect(hwnd, &rcWinCur);
+    bool offScreen = (rcWinCur.right > rcWork.right + 4 || rcWinCur.bottom > rcWork.bottom + 4 ||
+                      rcWinCur.left < rcWork.left - 4 || rcWinCur.top < rcWork.top - 4);
+
+    if (liveMonDpi != g_lastMonitorDpi || wantDpi != g_dpi ||
+        abs(rcCur.right - wantClientW) > 2 || abs(rcCur.bottom - wantClientH) > 2 || offScreen) {
+        ApplyDpiAndLayout(hwnd, liveMonDpi, NULL, offScreen);
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1557,6 +1862,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (id == ID_TRAY_OPEN) {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
+                SyncWindowToCurrentMonitorDpi(hwnd);
                 SetForegroundWindow(hwnd);
             } else if (id == ID_TRAY_TOGGLE) {
                 ToggleStartStop();
@@ -1582,11 +1888,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
+                SyncWindowToCurrentMonitorDpi(hwnd);
                 SetForegroundWindow(hwnd);
             } else if (lParam == WM_RBUTTONUP) {
                 ShowTrayMenu(hwnd);
             }
             return 0;
+
+        case WM_DPICHANGED: {
+            int newMonDpi = HIWORD(wParam);
+            const RECT* suggested = (const RECT*)lParam;
+            ApplyDpiAndLayout(hwnd, newMonDpi, suggested, false);
+            return 0;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            SyncWindowToCurrentMonitorDpi(hwnd);
+            return 0;
+        }
 
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) {
@@ -1594,6 +1913,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ShowWindow(hwnd, SW_HIDE);
                 TrimWorkingSet();
                 return 0;
+            }
+            if (!g_inDpiLayout && wParam == SIZE_RESTORED) {
+                int cw = LOWORD(lParam);
+                int ch = HIWORD(lParam);
+                if (cw > 0 && ch > 0 && (cw < S(BASE_CLIENT_W) - 2 || ch < S(BASE_CLIENT_H) - 2)) {
+                    int fitW = (cw * 96) / BASE_CLIENT_W;
+                    int fitH = (ch * 96) / BASE_CLIENT_H;
+                    int fitDpi = (fitW < fitH) ? fitW : fitH;
+                    if (fitDpi < 64) fitDpi = 64;
+                    if (fitDpi != g_dpi) {
+                        g_inDpiLayout = true;
+                        g_dpi = fitDpi;
+                        RecreateUiFonts(g_dpi);
+                        LayoutUiControls();
+                        ClampListScroll();
+                        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                        g_inDpiLayout = false;
+                    }
+                }
             }
             break;
 
@@ -1721,6 +2059,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         }
     }
 
+    EnableBestDpiAwareness();
+
     GdiplusStartupInput gdiplusStartupInput;
     GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, NULL);
 
@@ -1729,10 +2069,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     icex.dwICC = ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icex);
 
-    HDC screenDc = GetDC(NULL);
-    if (screenDc) {
-        g_dpi = GetDeviceCaps(screenDc, LOGPIXELSX);
-    }
+    int initMonDpi = GetLiveWindowDpi(NULL);
+    g_lastMonitorDpi = initMonDpi;
+    RECT initWork = GetTargetWorkArea(NULL, NULL);
+    int initNcW = 0, initNcH = 0;
+    g_dpi = ComputeEffectiveUiDpi(initMonDpi, initWork, initNcW, initNcH);
 
     auto loadMemFont = [&](int resId) -> HANDLE {
         HRSRC hRes = FindResourceW(hInstance, MAKEINTRESOURCEW(resId), RT_RCDATA);
@@ -1748,42 +2089,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     HANDLE hFontResReg  = loadMemFont(101);
     HANDLE hFontResSemi = loadMemFont(102);
+    g_hasInterReg  = (hFontResReg  != NULL);
+    g_hasInterSemi = (hFontResSemi != NULL);
 
-    auto hasFontFace = [&](const wchar_t* face) -> bool {
-        if (!screenDc || !face || !face[0]) return false;
-        LOGFONTW lf{};
-        lf.lfCharSet = DEFAULT_CHARSET;
-        wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
-        bool found = false;
-        EnumFontFamiliesExW(screenDc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
-            *(bool*)lp = true;
-            return 0;
-        }, (LPARAM)&found, 0);
-        return found;
-    };
-
-    auto makeUiFont = [&](int halfPts, int weight, const wchar_t* prefFace, const wchar_t* fallbackFace) -> HFONT {
-        const wchar_t* face = hasFontFace(prefFace) ? prefFace : fallbackFace;
-        return CreateFontW(-MulDiv(halfPts, g_dpi, 144), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, face);
-    };
-
-    const wchar_t* regFace  = (hFontResReg  != NULL) ? L"Inter"          : L"Segoe UI Variable Text";
-    const wchar_t* semiFace = (hFontResSemi != NULL) ? L"Inter SemiBold" : L"Segoe UI Variable Text Semibold";
-
-    g_hFontTitle    = makeUiFont(30, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-    g_hFontSection  = makeUiFont(17, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-    g_hFontStageNum = makeUiFont(28, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-    g_hFontNormal   = makeUiFont(18, FW_NORMAL, regFace,  L"Segoe UI");
-    g_hFontBold     = makeUiFont(18, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-    g_hFontSmall    = makeUiFont(16, FW_NORMAL, regFace,  L"Segoe UI");
-    g_hFontSmallB   = makeUiFont(16, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-    g_hFontBtnBig   = makeUiFont(19, FW_NORMAL, semiFace, L"Segoe UI Semibold");
-
-    if (screenDc) {
-        ReleaseDC(NULL, screenDc);
-    }
+    RecreateUiFonts(g_dpi);
 
     g_hBrMantle = CreateSolidBrush(CTP_MANTLE);
     g_hBrBase   = CreateSolidBrush(CTP_BASE);
@@ -1806,26 +2115,29 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     wc.lpszClassName = L"YuziDpiDarkLiquidGlassWnd";
     RegisterClassExW(&wc);
 
-    RECT rcWin = { 0, 0, S(640), S(766) };
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    AdjustWindowRectEx(&rcWin, style, FALSE, 0);
-
-    int winW = rcWin.right - rcWin.left;
-    int winH = rcWin.bottom - rcWin.top;
-    int scrW = GetSystemMetrics(SM_CXSCREEN);
-    int scrH = GetSystemMetrics(SM_CYSCREEN);
+    int winW = S(BASE_CLIENT_W) + initNcW;
+    int winH = S(BASE_CLIENT_H) + initNcH;
+    int workW = initWork.right - initWork.left;
+    int workH = initWork.bottom - initWork.top;
+    int initX = initWork.left + (workW - winW) / 2;
+    int initY = initWork.top + (workH - winH) / 2;
+    if (initX < initWork.left) initX = initWork.left;
+    if (initY < initWork.top)  initY = initWork.top;
 
     g_hMainWnd = CreateWindowExW(
         0,
         wc.lpszClassName,
         L"YuziDPI",
-        style,
-        (scrW - winW) / 2, (scrH - winH) / 2, winW, winH,
+        MAIN_WND_STYLE,
+        initX, initY, winW, winH,
         NULL, NULL, hInstance, NULL
     );
 
     if (g_hIconBig) SendMessageW(g_hMainWnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconBig);
     if (g_hIconSmall) SendMessageW(g_hMainWnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSmall);
+
+    // Gerçek monitör DPI (GetDpiForWindow) ve çalışma alanıyla kesin eşleştir
+    ApplyDpiAndLayout(g_hMainWnd, GetLiveWindowDpi(g_hMainWnd), NULL, true);
 
     bool startHidden = (lpCmdLine && wcsstr(lpCmdLine, L"--minimized") != nullptr);
 

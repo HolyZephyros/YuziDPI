@@ -6,8 +6,8 @@
 102 RCDATA "src/fonts/Inter-SemiBold.ttf"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,1,6,0
-PRODUCTVERSION  1,1,6,0
+FILEVERSION     1,1,7,0
+PRODUCTVERSION  1,1,7,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "HolyZephyros\0"
             VALUE "FileDescription",  "YuziDPI - Smart Local Proxy & Network Optimizer\0"
-            VALUE "FileVersion",      "1.1.6.0\0"
+            VALUE "FileVersion",      "1.1.7.0\0"
             VALUE "InternalName",     "YuziDPI\0"
             VALUE "LegalCopyright",   "Copyright (C) 2026 HolyZephyros. MIT License.\0"
             VALUE "OriginalFilename", "YuziDPI.exe\0"
             VALUE "ProductName",      "YuziDPI\0"
-            VALUE "ProductVersion",   "1.1.6.0\0"
+            VALUE "ProductVersion",   "1.1.7.0\0"
         END
     END
     BLOCK "VarFileInfo"
