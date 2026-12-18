@@ -42,16 +42,6 @@ build.bat
 
 ---
 
-## 🔐 Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- **Policy & Privacy details:** See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
-- **Committers, reviewers, and approvers:** [HolyZephyros](https://github.com/HolyZephyros).
-- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
----
-
 ## 📄 Lisans / License
 
 Bu proje [MIT Lisansı](LICENSE) altında açık kaynak olarak lisanslanmıştır.
