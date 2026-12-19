@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -286,24 +287,24 @@ ZeroDpiEngine::ZeroDpiEngine() {
         "pastebin.com"
     };
 
-    const char* discordDirs[] = {
+    std::string home = GetUserHomeDir();
+    std::vector<std::string> discordDirs = {
         "/usr/share/discord",
         "/opt/discord",
         "/opt/Discord",
         "/usr/lib/discord",
         "/usr/lib64/discord",
         "/var/lib/flatpak/app/com.discordapp.Discord",
-        "/snap/discord"
+        home + "/.local/share/flatpak/app/com.discordapp.Discord",
+        "/var/lib/flatpak/app/dev.vencord.Vesktop",
+        home + "/.local/share/flatpak/app/dev.vencord.Vesktop",
+        "/snap/discord",
+        home + "/.local/share/discord"
     };
-    for (const char* dir : discordDirs) {
+    for (const auto& dir : discordDirs) {
         if (PathExists(dir)) {
             AddTunnelItem(ITEM_FOLDER, dir);
-            break;
         }
-    }
-    std::string homeDisc = GetUserHomeDir() + "/.local/share/discord";
-    if (PathExists(homeDisc)) {
-        AddTunnelItem(ITEM_FOLDER, homeDisc);
     }
 
     for (const char* d : defaultDomains) {
@@ -537,6 +538,59 @@ static unsigned long FindLoopbackClientInode(uint16_t clientPortHost) {
     return ino;
 }
 
+static bool ReadProcEnvironInfo(pid_t pid, std::string& outFlatpakId, bool& outHasYuziProxy) {
+    outFlatpakId.clear();
+    outHasYuziProxy = false;
+    char envPath[64];
+    snprintf(envPath, sizeof(envPath), "/proc/%d/environ", (int)pid);
+    int fd = open(envPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    std::string buf;
+    buf.reserve(4096);
+    char chunk[4096];
+    ssize_t r = 0;
+    while (buf.size() < 65536 && (r = read(fd, chunk, sizeof(chunk))) > 0) {
+        buf.append(chunk, (size_t)r);
+    }
+    close(fd);
+
+    size_t pos = 0;
+    while (pos < buf.size()) {
+        size_t nul = buf.find('\0', pos);
+        size_t end = (nul == std::string::npos) ? buf.size() : nul;
+        if (end > pos) {
+            std::string entry = buf.substr(pos, end - pos);
+            if (entry.rfind("FLATPAK_ID=", 0) == 0) {
+                outFlatpakId = entry.substr(11);
+            } else if (entry.rfind("https_proxy=http://127.0.0.1:31", 0) == 0 ||
+                       entry.rfind("HTTPS_PROXY=http://127.0.0.1:31", 0) == 0 ||
+                       entry.rfind("http_proxy=http://127.0.0.1:31", 0) == 0 ||
+                       entry.rfind("HTTP_PROXY=http://127.0.0.1:31", 0) == 0) {
+                outHasYuziProxy = true;
+            }
+        }
+        if (nul == std::string::npos) break;
+        pos = nul + 1;
+    }
+    return true;
+}
+
+static std::string MapFlatpakSandboxExePath(pid_t pid, const std::string& rawExePath) {
+    if (rawExePath.rfind("/app/", 0) != 0) return rawExePath;
+    std::string flatpakId;
+    bool hasProxy = false;
+    if (!ReadProcEnvironInfo(pid, flatpakId, hasProxy) || flatpakId.empty()) {
+        return rawExePath;
+    }
+    std::string suffix = rawExePath.substr(4); // keep leading '/'
+    std::string sysBase = "/var/lib/flatpak/app/" + flatpakId;
+    if (PathExists(sysBase)) return sysBase + suffix;
+    std::string usrBase = GetUserHomeDir() + "/.local/share/flatpak/app/" + flatpakId;
+    if (PathExists(usrBase)) return usrBase + suffix;
+    return sysBase + suffix;
+}
+
 static bool GetSocketOwnerProcess(int clientSock, std::string& outFullPath, std::string& outExeName) {
     outFullPath.clear();
     outExeName.clear();
@@ -620,6 +674,7 @@ static bool GetSocketOwnerProcess(int clientSock, std::string& outFullPath, std:
         outFullPath.compare(outFullPath.size() - delSuffix.size(), delSuffix.size(), delSuffix) == 0) {
         outFullPath.resize(outFullPath.size() - delSuffix.size());
     }
+    outFullPath = MapFlatpakSandboxExePath(ownerPid, outFullPath);
     outExeName = ExtractFileName(outFullPath);
 
     std::lock_guard<std::mutex> lk(s_pidCacheMutex);
@@ -875,6 +930,10 @@ static std::string GetVerifiedDiscordFallbackIp(const std::string& lowerHost, in
 std::string ZeroDpiEngine::ResolveDoH(const std::string& host, BypassStage stage) {
     struct sockaddr_in sa{};
     if (inet_pton(AF_INET, host.c_str(), &(sa.sin_addr)) == 1) {
+        return host;
+    }
+    struct sockaddr_in6 sa6{};
+    if (inet_pton(AF_INET6, host.c_str(), &(sa6.sin6_addr)) == 1) {
         return host;
     }
 
@@ -1180,21 +1239,33 @@ static std::vector<uint8_t> BuildValidTls12ClientHello(const std::string& host) 
 }
 
 static int ConnectTcpWithTimeout(const std::string& ip, uint16_t port, int timeoutMs) {
-    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    bool isV6 = (ip.find(':') != std::string::npos);
+    int s = socket(isV6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
     if (s < 0) return -1;
 
     int flags = fcntl(s, F_GETFL, 0);
     if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
-        close(s);
-        return -1;
+    int cr = -1;
+    if (isV6) {
+        struct sockaddr_in6 addr6{};
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons(port);
+        if (inet_pton(AF_INET6, ip.c_str(), &addr6.sin6_addr) != 1) {
+            close(s);
+            return -1;
+        }
+        cr = connect(s, (struct sockaddr*)&addr6, sizeof(addr6));
+    } else {
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+            close(s);
+            return -1;
+        }
+        cr = connect(s, (struct sockaddr*)&addr, sizeof(addr));
     }
-
-    int cr = connect(s, (struct sockaddr*)&addr, sizeof(addr));
     if (cr < 0 && errno != EINPROGRESS) {
         close(s);
         return -1;
@@ -1511,11 +1582,22 @@ void ZeroDpiEngine::HandleHttpClient(int clientSock) {
 
         std::string host = target;
         uint16_t port = 443;
-        size_t colon = target.rfind(':');
-        if (colon != std::string::npos) {
-            host = target.substr(0, colon);
-            port = (uint16_t)atoi(target.substr(colon + 1).c_str());
-            if (port == 0) port = 443;
+        if (!target.empty() && target.front() == '[') {
+            size_t rb = target.find(']');
+            if (rb != std::string::npos) {
+                host = target.substr(1, rb - 1);
+                if (rb + 1 < target.size() && target[rb + 1] == ':') {
+                    port = (uint16_t)atoi(target.substr(rb + 2).c_str());
+                    if (port == 0) port = 443;
+                }
+            }
+        } else {
+            size_t colon = target.rfind(':');
+            if (colon != std::string::npos) {
+                host = target.substr(0, colon);
+                port = (uint16_t)atoi(target.substr(colon + 1).c_str());
+                if (port == 0) port = 443;
+            }
         }
 
         const char* okResp = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -1751,9 +1833,12 @@ void* ZeroDpiEngine::SocksAcceptThreadProc(void* param) {
     return nullptr;
 }
 
-static void CollectLinuxDiscordPids(std::vector<pid_t>& outPids, std::string& outExePath) {
+static void CollectLinuxDiscordPids(std::vector<pid_t>& outPids, std::string& outExePath,
+                                    std::string& outFlatpakId, bool& outHasYuziProxyEnv) {
     outPids.clear();
     outExePath.clear();
+    outFlatpakId.clear();
+    outHasYuziProxyEnv = false;
     uid_t myUid = getuid();
     DIR* procDir = opendir("/proc");
     if (!procDir) return;
@@ -1778,11 +1863,27 @@ static void CollectLinuxDiscordPids(std::vector<pid_t>& outPids, std::string& ou
 
         std::string pathStr(exeBuf);
         std::string exe = ExtractFileName(pathStr);
-        if (strcasecmp(exe.c_str(), "Discord") == 0 ||
-            (ContainsCaseInsensitive(pathStr, "/discord") && ContainsCaseInsensitive(exe, "discord"))) {
+        bool isDiscordProc = (strcasecmp(exe.c_str(), "Discord") == 0 ||
+                              strcasecmp(exe.c_str(), "DiscordCanary") == 0 ||
+                              strcasecmp(exe.c_str(), "DiscordPTB") == 0 ||
+                              strcasecmp(exe.c_str(), "vesktop") == 0 ||
+                              (ContainsCaseInsensitive(pathStr, "/discord") && ContainsCaseInsensitive(exe, "discord")));
+        if (isDiscordProc) {
             outPids.push_back(pid);
-            if (outExePath.empty() && strcasecmp(exe.c_str(), "Discord") == 0) {
+            if (outExePath.empty() &&
+                (strcasecmp(exe.c_str(), "Discord") == 0 ||
+                 strcasecmp(exe.c_str(), "DiscordCanary") == 0 ||
+                 strcasecmp(exe.c_str(), "DiscordPTB") == 0 ||
+                 strcasecmp(exe.c_str(), "vesktop") == 0)) {
                 outExePath = pathStr;
+            }
+            if (outFlatpakId.empty() || !outHasYuziProxyEnv) {
+                std::string fpid;
+                bool hasPrx = false;
+                if (ReadProcEnvironInfo(pid, fpid, hasPrx)) {
+                    if (!fpid.empty() && outFlatpakId.empty()) outFlatpakId = fpid;
+                    if (hasPrx) outHasYuziProxyEnv = true;
+                }
             }
         }
     }
@@ -1863,8 +1964,10 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
 
     std::vector<pid_t> pids;
     std::string discordExe;
-    CollectLinuxDiscordPids(pids, discordExe);
-    if (pids.empty() || discordExe.empty()) return;
+    std::string flatpakId;
+    bool hasYuziProxyEnv = false;
+    CollectLinuxDiscordPids(pids, discordExe, flatpakId, hasYuziProxyEnv);
+    if (pids.empty() || (discordExe.empty() && flatpakId.empty())) return;
 
     if (!m_lastProbeOk.load()) {
         BypassStage st = (BypassStage)m_activeStage.load();
@@ -1882,12 +1985,56 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
 
     if (HasDiscordRpcListenerLinux(pids)) return;
 
-    for (int step = 0; step < 15 && m_running.load(); ++step) {
+    // Flatpak Discord launched before YuziDPI cannot inherit new proxy overrides without restart;
+    // still wait briefly to ensure it is not already healthy via another route.
+    int waitSteps = (!flatpakId.empty() && !hasYuziProxyEnv) ? 5 : 15;
+    for (int step = 0; step < waitSteps && m_running.load(); ++step) {
         for (int s = 0; s < 5 && m_running.load(); ++s) SleepMs(100);
         if (!m_running.load()) return;
-        CollectLinuxDiscordPids(pids, discordExe);
+        CollectLinuxDiscordPids(pids, discordExe, flatpakId, hasYuziProxyEnv);
         if (pids.empty() || HasDiscordRpcListenerLinux(pids)) return;
     }
+
+    if (!flatpakId.empty()) {
+        pid_t killer = fork();
+        if (killer == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
+            execlp("flatpak", "flatpak", "kill", flatpakId.c_str(), (char*)nullptr);
+            _exit(127);
+        } else if (killer > 0) {
+            int st = 0;
+            waitpid(killer, &st, 0);
+        }
+        SleepMs(400);
+        for (pid_t pid : pids) {
+            if (kill(pid, 0) == 0) kill(pid, SIGTERM);
+        }
+        SleepMs(300);
+        for (pid_t pid : pids) {
+            if (kill(pid, 0) == 0) kill(pid, SIGKILL);
+        }
+        SleepMs(200);
+        if (!m_running.load()) return;
+
+        pid_t child = fork();
+        if (child == 0) {
+            setsid();
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            execlp("flatpak", "flatpak", "run", flatpakId.c_str(), (char*)nullptr);
+            _exit(127);
+        }
+        Log("[↻] Flatpak Discord (%s) aktif proxy ile otomatik yeniden başlatıldı.", flatpakId.c_str());
+        return;
+    }
+
+    if (!PathExists(discordExe)) return;
 
     for (pid_t pid : pids) kill(pid, SIGTERM);
     SleepMs(700);
@@ -1895,7 +2042,7 @@ void ZeroDpiEngine::RescueStuckStartupDiscord() {
         if (kill(pid, 0) == 0) kill(pid, SIGKILL);
     }
     SleepMs(150);
-    if (!m_running.load() || discordExe.empty()) return;
+    if (!m_running.load()) return;
 
     pid_t child = fork();
     if (child == 0) {
@@ -2008,6 +2155,7 @@ bool ZeroDpiEngine::Start(uint16_t httpPort, uint16_t socksPort, bool applySyste
 
 void ZeroDpiEngine::Stop() {
     if (!m_running.exchange(false)) return;
+    m_didStartupRescue.store(false);
 
     if (m_proxyOwned.load()) {
         EnableSystemSmartPac(false);
@@ -2163,6 +2311,125 @@ static void UpdateKdeKioSlaveRc(bool enable, int scope, uint16_t httpPort, uint1
     }
 }
 
+static std::string GetFlatpakGlobalOverridePath() {
+    const char* xdgData = getenv("XDG_DATA_HOME");
+    std::string base = (xdgData && xdgData[0]) ? std::string(xdgData) : (GetUserHomeDir() + "/.local/share");
+    return base + "/flatpak/overrides/global";
+}
+
+static bool IsFlatpakInstalled() {
+    const char* xdgData = getenv("XDG_DATA_HOME");
+    std::string userFlatpak = ((xdgData && xdgData[0]) ? std::string(xdgData) : (GetUserHomeDir() + "/.local/share")) + "/flatpak";
+    return PathExists("/var/lib/flatpak") || PathExists(userFlatpak) || PathExists("/usr/bin/flatpak");
+}
+
+static void UpdateFlatpakGlobalProxy(bool enable, int scope, uint16_t httpPort, const std::vector<TunnelTargetItem>& items) {
+    std::string path = GetFlatpakGlobalOverridePath();
+    if (!enable && !PathExists(path)) return;
+    if (enable && !IsFlatpakInstalled()) return;
+
+    GKeyFile* kf = g_key_file_new();
+    if (!kf) return;
+
+    if (PathExists(path)) {
+        g_key_file_load_from_file(kf, path.c_str(),
+            (GKeyFileFlags)(G_KEY_FILE_KEEP_COMMENTS | G_KEY_FILE_KEEP_TRANSLATIONS), nullptr);
+    }
+
+    const char* envGroup = "Environment";
+    const char* proxyKeys[] = { "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY" };
+
+    if (enable) {
+        size_t sl = path.rfind('/');
+        if (sl != std::string::npos) EnsureDirRecursive(path.substr(0, sl), 0755);
+
+        std::string proxyVal = "http://127.0.0.1:" + std::to_string(httpPort);
+        std::string noProxyVal = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+        if (scope == SCOPE_ALL_EXCEPT_EXCLUDED) {
+            for (const auto& it : items) {
+                if (it.isExcluded && it.enabled && it.type == ITEM_DOMAIN && !it.pathOrDomain.empty()) {
+                    noProxyVal += "," + it.pathOrDomain + ",." + it.pathOrDomain;
+                }
+            }
+        }
+
+        for (const char* k : proxyKeys) {
+            g_key_file_set_string(kf, envGroup, k, proxyVal.c_str());
+        }
+        g_key_file_set_string(kf, envGroup, "no_proxy", noProxyVal.c_str());
+        g_key_file_set_string(kf, envGroup, "NO_PROXY", noProxyVal.c_str());
+
+        gsize outLen = 0;
+        gchar* data = g_key_file_to_data(kf, &outLen, nullptr);
+        if (data) {
+            std::string tmpPath = path + ".yuzitmp";
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            if (ofs.is_open()) {
+                ofs.write(data, (std::streamsize)outLen);
+                ofs.close();
+                rename(tmpPath.c_str(), path.c_str());
+            }
+            g_free(data);
+        }
+    } else {
+        bool removedAny = false;
+        if (g_key_file_has_group(kf, envGroup)) {
+            for (const char* k : proxyKeys) {
+                gchar* val = g_key_file_get_string(kf, envGroup, k, nullptr);
+                if (val) {
+                    if (strncmp(val, "http://127.0.0.1:31", 19) == 0) {
+                        g_key_file_remove_key(kf, envGroup, k, nullptr);
+                        removedAny = true;
+                    }
+                    g_free(val);
+                }
+            }
+            if (removedAny) {
+                const char* npKeys[] = { "no_proxy", "NO_PROXY" };
+                for (const char* nk : npKeys) {
+                    gchar* nv = g_key_file_get_string(kf, envGroup, nk, nullptr);
+                    if (nv) {
+                        if (strncmp(nv, "localhost,127.0.0.1,::1,10.0.0.0/8", 34) == 0) {
+                            g_key_file_remove_key(kf, envGroup, nk, nullptr);
+                        }
+                        g_free(nv);
+                    }
+                }
+            }
+            gsize envKeyCount = 0;
+            gchar** envKeys = g_key_file_get_keys(kf, envGroup, &envKeyCount, nullptr);
+            if (envKeys) g_strfreev(envKeys);
+            if (envKeyCount == 0) {
+                g_key_file_remove_group(kf, envGroup, nullptr);
+            }
+        }
+
+        if (removedAny) {
+            gsize groupCount = 0;
+            gchar** groups = g_key_file_get_groups(kf, &groupCount);
+            if (groups) g_strfreev(groups);
+            if (groupCount == 0) {
+                unlink(path.c_str());
+            } else {
+                gsize outLen = 0;
+                gchar* data = g_key_file_to_data(kf, &outLen, nullptr);
+                if (data) {
+                    std::string tmpPath = path + ".yuzitmp";
+                    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+                    if (ofs.is_open()) {
+                        ofs.write(data, (std::streamsize)outLen);
+                        ofs.close();
+                        rename(tmpPath.c_str(), path.c_str());
+                    }
+                    g_free(data);
+                }
+            }
+        }
+    }
+
+    g_key_file_free(kf);
+}
+
 void ZeroDpiEngine::WriteProxyEnvFile(bool enable) {
     std::string envPath = GetConfigDir() + "/proxy.env";
     if (!enable) {
@@ -2218,6 +2485,17 @@ bool ZeroDpiEngine::HasStaleYuziSystemProxy() {
         while (std::getline(ifs, line)) {
             if (ContainsCaseInsensitive(line, "http://127.0.0.1:31") &&
                 (ContainsCaseInsensitive(line, "/proxy.pac") || line.rfind("httpProxy=", 0) == 0)) {
+                return true;
+            }
+        }
+    }
+
+    std::string flatpakPath = GetFlatpakGlobalOverridePath();
+    if (PathExists(flatpakPath)) {
+        std::ifstream ifs(flatpakPath);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (ContainsCaseInsensitive(line, "proxy=http://127.0.0.1:31")) {
                 return true;
             }
         }
@@ -2323,6 +2601,7 @@ bool ZeroDpiEngine::EnableSystemSmartPac(bool enable) {
         UpdateKdeKioSlaveRc(enable, scope, hp, sp, pacUrl);
     }
 
+    UpdateFlatpakGlobalProxy(enable, scope, hp, GetTunnelItems());
     WriteProxyEnvFile(enable);
     m_proxyOwned.store(enable);
     return true;

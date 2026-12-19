@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <mutex>
 
 // Lightweight native Linux HTTPS client using GLib/GIO (GSocketClient + system TLS)
 // with automatic runtime fallback to libcurl.so.4 via dlopen (zero extra link deps).
@@ -215,14 +216,18 @@ static inline bool HttpsGetToMemoryCurl(const std::string& url,
                                         int timeoutSec,
                                         std::string& outBody) {
     outBody.clear();
+    static std::mutex s_curlMtx;
     static void* s_curlLib = nullptr;
     static bool s_triedLoad = false;
-    if (!s_triedLoad) {
-        s_triedLoad = true;
-        const char* names[] = { "libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so" };
-        for (const char* n : names) {
-            s_curlLib = dlopen(n, RTLD_LAZY);
-            if (s_curlLib) break;
+    {
+        std::lock_guard<std::mutex> lk(s_curlMtx);
+        if (!s_triedLoad) {
+            s_triedLoad = true;
+            const char* names[] = { "libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so" };
+            for (const char* n : names) {
+                s_curlLib = dlopen(n, RTLD_LAZY);
+                if (s_curlLib) break;
+            }
         }
     }
     if (!s_curlLib) return false;
