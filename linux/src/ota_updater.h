@@ -86,11 +86,13 @@ static inline std::string ExtractJsonStringFieldLinux(const std::string& json, c
 }
 
 static inline std::string FindLinuxAssetDownloadUrl(const std::string& json) {
+    static const std::string kSuffix = "/yuzidpi-linux-x86_64";
     size_t pos = 0;
     while (true) {
         std::string url = ExtractJsonStringFieldLinux(json, "browser_download_url", pos);
         if (url.empty()) break;
-        if (url.find("yuzidpi-linux-x86_64") != std::string::npos) {
+        if (url.size() >= kSuffix.size() &&
+            url.compare(url.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
             return url;
         }
         size_t next = json.find(url, pos);
@@ -98,6 +100,14 @@ static inline std::string FindLinuxAssetDownloadUrl(const std::string& json) {
         pos = next + url.size();
     }
     return "";
+}
+
+static inline bool IsSelfBinaryWritableLinux() {
+    std::string exePath = ZeroDpiEngine::GetSelfExePath();
+    if (exePath.empty() || exePath[0] != '/') return false;
+    size_t sl = exePath.rfind('/');
+    std::string parentDir = (sl != std::string::npos) ? exePath.substr(0, sl) : ".";
+    return access(parentDir.c_str(), W_OK) == 0;
 }
 
 static inline bool VerifyStagedElfSafe(const std::string& filePath) {

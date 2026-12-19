@@ -4,7 +4,14 @@
 
 *English summary:* **YuziDPI** is a free, open-source (MIT), driverless, single-file native **Smart Local Proxy (HTTP/SOCKS5) & Network Packet Optimizer** for **Windows (Win32 C++)** and **Linux (GTK3 C++17 + `--headless` CLI)**, featuring per-domain/per-application routing rules, Catppuccin Mocha UI with embedded Inter v20 fonts, High-DPI support, and 19 languages.
 
-> **[⬇ Windows Sürümünü İndir (YuziDPI.exe — v1.1.7)](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/YuziDPI.exe)**
+### ⬇ İndirme / Download (v1.1.7)
+
+| Platform | Paket / Dosya | İndirme |
+|---|---|---|
+| **Windows (64-bit)** | Tek dosya taşınabilir `.exe` | [**YuziDPI.exe**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/YuziDPI.exe) |
+| **Fedora / openSUSE / RHEL** | Çift tıkla kurulum (`.rpm`) | [**yuzidpi-x86_64.rpm**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/yuzidpi-x86_64.rpm) |
+| **Ubuntu / Debian / Mint** | Çift tıkla kurulum (`.deb`) | [**yuzidpi-amd64.deb**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/yuzidpi-amd64.deb) |
+| **Diğer Linux (Arch / Taşınabilir)** | Evrensel tek dosya (`x86_64`) | [**yuzidpi-linux-x86_64**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/yuzidpi-linux-x86_64) |
 
 ---
 
@@ -27,36 +34,39 @@
 ## 🚀 Kurulum & Kullanım / Usage
 
 ### Windows
-1. [**Releases**](https://github.com/HolyZephyros/YuziDPI/releases/latest) sayfasından `YuziDPI.exe` dosyasını indirin ve çalıştırın.
+1. [**YuziDPI.exe**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/YuziDPI.exe) dosyasını indirin ve çalıştırın.
 2. **Kaldırma:** Uygulamadan **Çıkış** yapın (sistem proxy'si otomatik temizlenir), açıksa **Windows ile Aç** seçeneğini kapatın, `YuziDPI.exe` ve isteğe bağlı `%APPDATA%\YuziDPI` klasörünü silin.
 
-### Linux (Native GTK3 + CLI)
-```bash
-# Derleme bağımlılıkları (Ubuntu / Debian)
-sudo apt install -y g++ pkg-config libgtk-3-dev libfontconfig1-dev
-
-# Tek komutla derle (Inter fontları ve ikon binary içine gömülür)
-bash linux/build-linux.sh
-
-# Masaüstü arayüzü ile çalıştır (Wayland / X11)
-./linux/yuzidpi-linux-x86_64
-
-# Veya arayüzsüz CLI / daemon modunda çalıştır
-./linux/yuzidpi-linux-x86_64 --headless --stage 2
-
-# İsteğe bağlı: uygulama menüsüne ekle (sudo gerekmez)
-bash linux/install-desktop.sh
-```
-- **Kaldırma (Linux):** Uygulamadan çıkın (`org.gnome.system.proxy` / `kioslaverc` otomatik sıfırlanır), `~/.local/bin/yuzidpi`, `~/.local/share/applications/yuzidpi.desktop`, `~/.config/autostart/yuzidpi.desktop` ve isteğe bağlı `~/.config/yuzidpi` klasörünü silin.
+### Linux — Hazır Paketle Kurulum (Önerilen)
+- **Fedora / openSUSE / RHEL:** [**yuzidpi-x86_64.rpm**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/yuzidpi-x86_64.rpm) dosyasına çift tıklayıp kurun (veya `sudo dnf install ./yuzidpi-x86_64.rpm`) ve uygulama menüsünden **YuziDPI**'ı açın.
+- **Ubuntu / Debian / Mint / Pop!_OS:** [**yuzidpi-amd64.deb**](https://github.com/HolyZephyros/YuziDPI/releases/latest/download/yuzidpi-amd64.deb) dosyasına çift tıklayıp kurun (veya `sudo apt install ./yuzidpi-amd64.deb`) ve uygulama menüsünden **YuziDPI**'ı açın.
+- **Taşınabilir Tek Dosya (Arch / Diğer Dağıtımlar / Sunucu):**
+  ```bash
+  chmod +x yuzidpi-linux-x86_64
+  ./yuzidpi-linux-x86_64              # Masaüstü arayüzü (Wayland / X11)
+  ./yuzidpi-linux-x86_64 --headless   # Arayüzsüz CLI / daemon modu
+  ```
+- **Kaldırma (Linux):** Uygulamadan çıkın (`org.gnome.system.proxy` / `kioslaverc` otomatik sıfırlanır), paketi kaldırın (`sudo dnf remove yuzidpi` / `sudo apt remove yuzidpi`) ve isteğe bağlı `~/.config/yuzidpi` klasörünü silin.
 
 ---
 
-## 🛠️ Derleme (Windows — Kaynaktan)
+## 🛠️ Kaynaktan Derleme / Build from Source
 
+### Windows
 MinGW-w64 (`g++` ve `windres`) ile tek komutla derlenir:
-
 ```bat
 build.bat
+```
+
+### Linux
+```bash
+# Derleme bağımlılıkları:
+# Ubuntu / Debian: sudo apt install -y g++ pkg-config libgtk-3-dev libfontconfig1-dev
+# Fedora:          sudo dnf install -y gcc-c++ pkgconf-pkg-config gtk3-devel fontconfig-devel
+# Arch Linux:      sudo pacman -S --needed base-devel gtk3 fontconfig
+
+bash linux/build-linux.sh
+./linux/yuzidpi-linux-x86_64
 ```
 
 ---

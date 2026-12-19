@@ -5,12 +5,19 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      attach_linux_to_tag:
+        description: 'Optional existing release tag (e.g. v1.1.7) to attach Linux packages without modifying Windows YuziDPI.exe'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.attach_linux_to_tag == ''
     runs-on: windows-latest
     steps:
       - name: Checkout Source
@@ -35,7 +42,7 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v5
 
-      - name: Compile Universal Linux Binary in Ubuntu 22.04 (GLIBC 2.35, ET_EXEC, Static libstdc++)
+      - name: Compile Universal Linux Binary in Ubuntu 22.04 (GLIBC <= 2.35, ET_EXEC, Static libstdc++)
         run: |
           docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euo pipefail -c '
             apt-get update -qq
@@ -44,12 +51,16 @@ jobs:
           '
           sudo chown "$(id -u):$(id -g)" ./yuzidpi-linux-x86_64
 
-      - name: Install Runtime Smoke-Test Tools on Ubuntu 24.04 Host
+      - name: Install Packaging & Verification Tools on Ubuntu 24.04 Host
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libgtk-3-0 libfontconfig1 xvfb >/dev/null
+          sudo apt-get install -y -qq libgtk-3-0 libfontconfig1 xvfb rpm >/dev/null
 
-      - name: Verify Universal Binary (ELF Type, GLIBC <= 2.35, Live Proxy & GTK3 GUI on Ubuntu 24.04)
+      - name: Package Native .deb and .rpm Installers
+        run: |
+          bash linux/package-linux.sh ./yuzidpi-linux-x86_64 "$PWD"
+
+      - name: Verify Universal Binary & Live Proxy + GTK3 GUI on Ubuntu 24.04
         run: |
           file ./yuzidpi-linux-x86_64
           file ./yuzidpi-linux-x86_64 | grep -q "LSB executable"
@@ -66,11 +77,30 @@ jobs:
           wait "$PID"
           xvfb-run -a timeout -s TERM 3 ./yuzidpi-linux-x86_64 --no-sys-proxy || test $? -eq 124 || test $? -eq 0
 
-      - name: Upload Linux Binary Artifact
+      - name: Verify .deb Install on Ubuntu 24.04 & .rpm Install on Fedora Container
+        run: |
+          sudo apt-get install -y ./yuzidpi-amd64.deb
+          test -x /usr/bin/yuzidpi
+          test -f /usr/share/applications/yuzidpi.desktop
+          test -f /usr/share/icons/hicolor/64x64/apps/yuzidpi.png
+          /usr/bin/yuzidpi --verify-test
+          sudo apt-get remove -y yuzidpi
+          docker run --rm -v "$PWD:/work:ro" fedora:latest bash -euo pipefail -c '
+            dnf install -y -q /work/yuzidpi-x86_64.rpm
+            test -x /usr/bin/yuzidpi
+            test -f /usr/share/applications/yuzidpi.desktop
+            test -f /usr/share/icons/hicolor/64x64/apps/yuzidpi.png
+            /usr/bin/yuzidpi --verify-test
+          '
+
+      - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: yuzidpi-linux
-          path: yuzidpi-linux-x86_64
+          path: |
+            yuzidpi-linux-x86_64
+            yuzidpi-amd64.deb
+            yuzidpi-x86_64.rpm
 
   publish-release:
     needs: [build-windows, build-linux]
@@ -89,4 +119,27 @@ jobs:
           files: |
             dist/YuziDPI.exe
             dist/yuzidpi-linux-x86_64
+            dist/yuzidpi-amd64.deb
+            dist/yuzidpi-x86_64.rpm
           generate_release_notes: true
+
+  attach-linux-release:
+    needs: [build-linux]
+    if: github.event_name == 'workflow_dispatch' && inputs.attach_linux_to_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yuzidpi-linux
+          path: dist
+
+      - name: Attach Linux Packages to Existing Release (Preserving Windows Binary)
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.attach_linux_to_tag }}
+          overwrite_files: true
+          files: |
+            dist/yuzidpi-linux-x86_64
+            dist/yuzidpi-amd64.deb
+            dist/yuzidpi-x86_64.rpm

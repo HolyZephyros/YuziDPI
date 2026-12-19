@@ -682,6 +682,12 @@ static void OnLangButtonClicked(GtkButton* btn, gpointer) {
 static void OnUpdateButtonClicked(GtkButton*, gpointer) {
     OtaUiState st = (OtaUiState)g_ota.state.load();
     if (st == OTA_UI_AVAILABLE) {
+        if (!IsSelfBinaryWritableLinux()) {
+            gtk_show_uri_on_window(GTK_WINDOW(g_window),
+                                   "https://github.com/HolyZephyros/YuziDPI/releases/latest",
+                                   GDK_CURRENT_TIME, nullptr);
+            return;
+        }
         StartOtaJobLinux(true, true, true);
     } else if (!g_ota.busy.load()) {
         StartOtaJobLinux(g_chkUpdCheck && g_chkUpdAuto, true, false);
@@ -1560,6 +1566,8 @@ int main(int argc, char** argv) {
     YuziAssets::InitEmbeddedFontsAndIcon(hasInter, iconDir, iconPath);
 
     gtk_init(&argc, &argv);
+    g_set_prgname("yuzidpi");
+    g_set_application_name("YuziDPI");
 
     if (pipe2(g_sigPipe, O_NONBLOCK | O_CLOEXEC) == 0) {
         signal(SIGINT, PosixSignalHandler);
