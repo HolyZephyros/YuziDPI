@@ -6,5 +6,7 @@
 *.update
 yuzidpi.ini
 zerodpi.ini
+yuzidpi-linux-*
+linux/build/
 .agents/
 kural.md

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout Source
@@ -23,9 +23,61 @@ jobs:
           windres src\app.rc -O coff -o src\app_res.o
           g++ -std=c++17 -O2 -static -mwindows -municode src\main.cpp src\dpi_engine.cpp src\app_res.o -o YuziDPI.exe -lws2_32 -liphlpapi -lwinhttp -lwininet -ldwmapi -lgdiplus -lgdi32 -luser32 -lshell32 -lpsapi -ladvapi32 -lcomctl32 -lcomdlg32 -lole32 -luuid
 
+      - name: Upload Windows Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuzidpi-windows
+          path: YuziDPI.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v5
+
+      - name: Install GTK3 & Fontconfig Dev Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libgtk-3-dev libfontconfig1-dev
+
+      - name: Compile Native Linux Binary
+        run: |
+          bash linux/build-linux.sh ./yuzidpi-linux-x86_64
+
+      - name: Verify Linux Binary (Headless Probe & Live Local Proxy)
+        run: |
+          file ./yuzidpi-linux-x86_64
+          ldd ./yuzidpi-linux-x86_64
+          ./yuzidpi-linux-x86_64 --verify-test
+          ./yuzidpi-linux-x86_64 --self-test-proxy &
+          PID=$!
+          sleep 1
+          curl -fsS http://127.0.0.1:3199/proxy.pac | grep -q "discord.com"
+          curl -fsSI -x http://127.0.0.1:3199 https://discord.com | head -n 3
+          curl -fsSI --socks5-hostname 127.0.0.1:1099 https://discord.com | head -n 3
+          wait "$PID"
+
+      - name: Upload Linux Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuzidpi-linux
+          path: yuzidpi-linux-x86_64
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: YuziDPI.exe
+          files: |
+            dist/YuziDPI.exe
+            dist/yuzidpi-linux-x86_64
           generate_release_notes: true

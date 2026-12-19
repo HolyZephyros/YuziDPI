@@ -99,7 +99,7 @@ static inline std::string FindExeDownloadUrlInReleaseJson(const std::string& jso
     while (true) {
         std::string url = ExtractJsonStringField(json, "browser_download_url", pos);
         if (url.empty()) break;
-        if (url.find(".exe") != std::string::npos || url.find("YuziDPI") != std::string::npos) {
+        if (url.find(".exe") != std::string::npos) {
             return url;
         }
         size_t next = json.find(url, pos);
