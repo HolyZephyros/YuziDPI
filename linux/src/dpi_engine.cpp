@@ -579,7 +579,7 @@ static bool GetSocketOwnerProcess(int clientSock, std::string& outFullPath, std:
         struct dirent* fent = nullptr;
         while ((fent = readdir(fdDir)) != nullptr) {
             if (fent->d_name[0] == '.') continue;
-            char linkPath[128];
+            char linkPath[320];
             char targetBuf[128];
             snprintf(linkPath, sizeof(linkPath), "/proc/%d/fd/%s", (int)pid, fent->d_name);
             ssize_t len = readlink(linkPath, targetBuf, sizeof(targetBuf) - 1);
@@ -1824,7 +1824,7 @@ static bool HasDiscordRpcListenerLinux(const std::vector<pid_t>& pids) {
         struct dirent* fent = nullptr;
         while ((fent = readdir(fdDir)) != nullptr) {
             if (fent->d_name[0] == '.') continue;
-            char linkPath[128], targetBuf[128];
+            char linkPath[320], targetBuf[128];
             snprintf(linkPath, sizeof(linkPath), "/proc/%d/fd/%s", (int)pid, fent->d_name);
             ssize_t len = readlink(linkPath, targetBuf, sizeof(targetBuf) - 1);
             if (len > 8 && memcmp(targetBuf, "socket:[", 8) == 0) {

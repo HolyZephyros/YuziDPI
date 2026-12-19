@@ -138,7 +138,7 @@ static bool AcquireSingleInstance(bool wantShowExisting) {
             if (s >= 0) {
                 struct sockaddr_un addr{};
                 addr.sun_family = AF_UNIX;
-                strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
+                snprintf(addr.sun_path, sizeof(addr.sun_path), "%.*s", (int)(sizeof(addr.sun_path) - 1), sockPath);
                 if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
                     const char* cmd = "SHOW\n";
                     ssize_t ign = write(s, cmd, strlen(cmd));
@@ -155,7 +155,7 @@ static bool AcquireSingleInstance(bool wantShowExisting) {
     if (g_ipcListenFd >= 0) {
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%.*s", (int)(sizeof(addr.sun_path) - 1), sockPath);
         if (bind(g_ipcListenFd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
             listen(g_ipcListenFd, 8) != 0) {
             close(g_ipcListenFd);
