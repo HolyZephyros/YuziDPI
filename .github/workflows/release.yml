@@ -78,14 +78,14 @@ jobs:
           xvfb-run -a timeout -s TERM 3 ./yuzidpi-linux-x86_64 --no-sys-proxy || test $? -eq 124 || test $? -eq 0
           mkdir -p "$HOME/.local/share/flatpak/overrides"
           printf '[Context]\nfilesystems=home;\n\n[Environment]\nMY_CUSTOM_FLAG=keepme\n' > "$HOME/.local/share/flatpak/overrides/global"
-          ./yuzidpi-linux-x86_64 --headless --stage 2 &
+          ./yuzidpi-linux-x86_64 --headless --stage 2 --port 3987 &
           HPID=$!
           sleep 2
-          grep -q "https_proxy=http://127.0.0.1:3131" "$HOME/.local/share/flatpak/overrides/global"
+          grep -q "https_proxy=http://127.0.0.1:3987" "$HOME/.local/share/flatpak/overrides/global"
           grep -q "MY_CUSTOM_FLAG=keepme" "$HOME/.local/share/flatpak/overrides/global"
           kill -TERM "$HPID"
           wait "$HPID" || true
-          ! grep -q "127.0.0.1:3131" "$HOME/.local/share/flatpak/overrides/global"
+          ! grep -q "127.0.0.1:3987" "$HOME/.local/share/flatpak/overrides/global"
           grep -q "MY_CUSTOM_FLAG=keepme" "$HOME/.local/share/flatpak/overrides/global"
           grep -q "filesystems=home;" "$HOME/.local/share/flatpak/overrides/global"
           rm -rf "$HOME/.local/share/flatpak"
