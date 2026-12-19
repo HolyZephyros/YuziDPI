@@ -35,9 +35,17 @@ echo "[*] Embedding Inter v20 fonts and icon..."
     objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents assets_res.o
 )
 
-echo "[*] Compiling YuziDPI native Linux binary ($ARCH)..."
+# Use static libstdc++/libgcc when available for maximum cross-distro portability
+EXTRA_LINK_FLAGS=""
+if g++ -x c++ - -fno-pie -no-pie -static-libstdc++ -static-libgcc -o "$BUILD_DIR/probe_static" <<< 'int main(){return 0;}' >/dev/null 2>&1; then
+    EXTRA_LINK_FLAGS="-static-libstdc++ -static-libgcc"
+    rm -f "$BUILD_DIR/probe_static"
+fi
+
+echo "[*] Compiling YuziDPI universal native Linux binary ($ARCH, ET_EXEC, $EXTRA_LINK_FLAGS)..."
 # shellcheck disable=SC2046
-g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wl,--as-needed \
+g++ -std=c++17 -O2 -fno-pie -no-pie $EXTRA_LINK_FLAGS \
+    -Wall -Wextra -Wno-unused-parameter -Wl,--as-needed \
     "$SCRIPT_DIR/src/main.cpp" \
     "$SCRIPT_DIR/src/dpi_engine.cpp" \
     "$BUILD_DIR/assets_res.o" \
